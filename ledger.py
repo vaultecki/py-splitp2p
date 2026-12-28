@@ -2,122 +2,117 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Ledger — debt and balance calculation.
+Splitting amounts, balances and suggested payments.
 
-Works on model objects (Expense, Settlement) — not DB rows directly.
-All amounts are integers in the smallest currency unit (e.g. cents for EUR).
-
-compute_balances():   net balance per pubkey
-compute_settlements(): minimize number of transfers (greedy)
+All amounts are integers in the smallest unit of the group currency. People are
+identified by their public key. Every device must come to the same result, down
+to who pays the last cent.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-# ---------------------------------------------------------------------------
-# Cache key
-# ---------------------------------------------------------------------------
+from records import (
+    MAX_SHARES,
+    PERCENT_TOTAL,
+    SPLIT_AMOUNTS,
+    SPLIT_EQUAL,
+    SPLIT_PERCENT,
+    Expense,
+    Record,
+    Settlement,
+    Share,
+)
+
+Balances = dict[bytes, int]  # positive: gets money back
 
 
-def ledger_cache_key(expenses: Sequence, settlements: Sequence = ()) -> int:
-    """Hash of current state. Recompute ledger only when this changes."""
-    return hash(
-        tuple(
-            (
-                e.id,
-                e.timestamp,
-                e.is_deleted,
-                e.lamport_clock,
-                # Splits sync separately and may arrive after their expense
-                tuple((s.payer_key, s.debtor_key, s.amount) for s in e.splits),
-            )
-            for e in expenses
-        )
-        + tuple((s.id, s.timestamp, s.is_deleted, s.lamport_clock) for s in settlements)
-    )
+class SplitError(ValueError):
+    """The message is meant for the user."""
 
 
-# ---------------------------------------------------------------------------
-# Balance calculation
-# ---------------------------------------------------------------------------
-
-
-def compute_balances(expenses: Sequence, settlements: Sequence = ()) -> dict[str, int]:
+def split(
+    amount: int, mode: int, parts: Mapping[bytes, int], record_id: bytes
+) -> tuple[Share, ...]:
     """
-    Net balance per pubkey in minor currency units.
-      Positive = owed money (paid more than share)
-      Negative = owes money (paid less than share)
+    Divides an amount. `parts` holds each person's input: an amount, basis
+    points or a number of shares; for an equal split it is ignored.
 
-    expenses:    Expense model objects with .splits (list of Split)
-    settlements: Settlement model objects (recorded payments)
+    The id of the expense decides who pays spare cents, so it is not always the
+    same person.
     """
-    bal: dict[str, int] = {}
+    if not 1 <= len(parts) <= MAX_SHARES:
+        raise SplitError(f"Select between 1 and {MAX_SHARES} people.")
+    people = sorted(parts)
+    if mode == SPLIT_AMOUNTS:
+        if sum(parts.values()) != amount:
+            raise SplitError("The individual amounts do not add up to the total.")
+        return tuple(Share(p, parts[p]) for p in people)
+    weights = [1 if mode == SPLIT_EQUAL else parts[p] for p in people]
+    total = sum(weights)
+    if mode == SPLIT_PERCENT and total != PERCENT_TOTAL:
+        raise SplitError("The percentages must add up to 100.")
+    if total == 0:
+        raise SplitError("The shares must not all be zero.")
 
-    for exp in expenses:
-        if exp.is_deleted:
-            continue
-        # Credit whoever paid (not necessarily the expense's author) and debit
-        # the debtor, share by share. Balances therefore always sum to zero,
-        # even while some splits have not been synced yet.
-        for s in exp.splits:
-            bal[s.payer_key] = bal.get(s.payer_key, 0) + s.amount
-            bal[s.debtor_key] = bal.get(s.debtor_key, 0) - s.amount
-
-    for s in settlements:
-        if s.is_deleted:
-            continue
-        # from_key paid → their debt decreases
-        bal[s.from_key] = bal.get(s.from_key, 0) + s.amount
-        # to_key received → their credit decreases
-        bal[s.to_key] = bal.get(s.to_key, 0) - s.amount
-
-    return bal
-
-
-def balance_summary(own_pubkey: str, balances: dict[str, int]) -> dict:
-    """Summary for sidebar display."""
-    net = balances.get(own_pubkey, 0)
-    owes = sum(-b for pk, b in balances.items() if pk != own_pubkey and b < 0)
-    owed = sum(b for pk, b in balances.items() if pk != own_pubkey and b > 0)
-    return {"net": net, "owes_total": owes, "owed_total": owed}
+    n = len(people)
+    amounts, remainders = map(list, zip(*(divmod(amount * w, total) for w in weights), strict=True))
+    start = int.from_bytes(record_id[:8]) % n
+    # Largest remainder first; fewer than n units are left
+    order = sorted(range(n), key=lambda i: (-remainders[i], (i - start) % n))
+    for i in order[: amount - sum(amounts)]:
+        amounts[i] += 1
+    inputs = [None if mode == SPLIT_EQUAL else w for w in weights]
+    return tuple(map(Share, people, amounts, inputs))
 
 
-# ---------------------------------------------------------------------------
-# Suggested settlements (display only, not persisted)
-# ---------------------------------------------------------------------------
+def compute_balances(records: Iterable[Record]) -> Balances:
+    """Net balance per person. The sum is always zero."""
+    result: Balances = {}
+
+    def add(who: bytes, amount: int) -> None:
+        result[who] = result.get(who, 0) + amount
+
+    for record in records:
+        match record.content:
+            case Expense() as e:
+                # The payer gets the credit, not the author of the record
+                add(e.payer, e.amount)
+                for share in e.shares:
+                    add(share.who, -share.amount)
+            case Settlement() as s:
+                add(s.sender, s.amount)
+                add(s.receiver, -s.amount)
+    return result
 
 
-@dataclass
-class SuggestedSettlement:
-    """A suggested debt payment. Not stored — computed on the fly."""
+@dataclass(frozen=True)
+class Transfer:
+    """A suggested payment. Not stored anywhere."""
 
-    debtor: str  # pubkey — should pay
-    creditor: str  # pubkey — should receive
-    amount: int  # minor currency units
+    debtor: bytes
+    creditor: bytes
+    amount: int
 
 
-def compute_settlements(balances: dict[str, int]) -> list[SuggestedSettlement]:
-    """Greedy: minimize number of transfers to settle all debts."""
-    debtors = sorted([(pk, -b) for pk, b in balances.items() if b < 0], key=lambda x: -x[1])
-    creditors = sorted([(pk, b) for pk, b in balances.items() if b > 0], key=lambda x: -x[1])
-    result: list[SuggestedSettlement] = []
-    d_i = c_i = 0
-    while d_i < len(debtors) and c_i < len(creditors):
-        d_pk, d_amt = debtors[d_i]
-        c_pk, c_amt = creditors[c_i]
-        pay = min(d_amt, c_amt)
-        if pay > 0:
-            result.append(SuggestedSettlement(d_pk, c_pk, pay))
-        d_amt -= pay
-        c_amt -= pay
-        if d_amt == 0:
-            d_i += 1
-        else:
-            debtors[d_i] = (d_pk, d_amt)
-        if c_amt == 0:
-            c_i += 1
-        else:
-            creditors[c_i] = (c_pk, c_amt)
+def suggest_settlements(balances: Balances) -> list[Transfer]:
+    """
+    Repeatedly lets the largest debtor pay the largest creditor; ties go to the
+    smaller key. At most n - 1 payments, not necessarily the minimum.
+    """
+    if sum(balances.values()):
+        raise ValueError("the balances do not add up to zero")
+    open_balances = {k: b for k, b in balances.items() if b}
+    result = []
+    while open_balances:
+        debtor = min(open_balances, key=lambda k: (open_balances[k], k))
+        creditor = min(open_balances, key=lambda k: (-open_balances[k], k))
+        amount = min(-open_balances[debtor], open_balances[creditor])
+        result.append(Transfer(debtor, creditor, amount))
+        for who, change in ((debtor, amount), (creditor, -amount)):
+            open_balances[who] += change
+            if not open_balances[who]:
+                del open_balances[who]
     return result

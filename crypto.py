@@ -2,61 +2,45 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Crypto Module
+Keys, signatures and message encryption.
 
-Two layers:
-  1. Ed25519  (pynacl SigningKey)  — every record signed by its author
-  2. SecretBox (XSalsa20-Poly1305) — 32-byte group key encrypts wire data
+Two independent secrets:
+  - The identity key (Ed25519) of a person signs their records. Its public
+    part is the member's id.
+  - The group secret (32 random bytes) is shared by invitation. Everything else
+    about a group is derived from it: its id, the key for messages and the key
+    under which its devices meet in the public DHT.
 
-Signing:
-  Each model has canonical_bytes() — a deterministic byte representation
-  of its synced fields (local-only fields like is_stored are excluded).
-  The signature is stored in the model's `signature` field.
-
-Encryption:
-  Records are serialized via model.to_wire_dict(), JSON-encoded, then
-  encrypted with SecretBox before transmission. The receiver decrypts,
-  verifies the Ed25519 signature, then saves to the normalized DB.
-
-File chunks:
-  Attachment files are transferred in encrypted chunks over a direct
-  libp2p stream. Each chunk is individually encrypted with SecretBox.
+What a signature or encryption is meant for is always part of the input, so
+nothing can be reused in another place.
 """
 
 import hashlib
-import json
+import hmac
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 
-import nacl.encoding
+import nacl.bindings
 import nacl.exceptions
-import nacl.secret
 import nacl.signing
 import nacl.utils
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------------
-# Group key
-# ---------------------------------------------------------------------------
-
-
-def generate_group_key() -> bytes:
-    """Random 32-byte SecretBox key. Generated once, shared via QR."""
-    return nacl.utils.random(nacl.secret.SecretBox.KEY_SIZE)
+HKDF_SALT = b"splitp2p/2"
+RECORD_CONTEXT = b"splitp2p/record/2\0"
+PEER_CONTEXT = b"splitp2p/peer/2\0"
+MESSAGE_CONTEXT = b"splitp2p/msg/2\0"
+NONCE_LEN = 24
 
 
-def _box(group_key: bytes) -> nacl.secret.SecretBox:
-    if len(group_key) != nacl.secret.SecretBox.KEY_SIZE:
-        raise ValueError(
-            f"Group key must be {nacl.secret.SecretBox.KEY_SIZE} bytes, got {len(group_key)}"
-        )
-    return nacl.secret.SecretBox(group_key)
+class CryptoError(Exception):
+    """A message or signature that does not fit."""
 
 
 # ---------------------------------------------------------------------------
-# Ed25519 key management
+# Identity
 # ---------------------------------------------------------------------------
 
 
@@ -72,172 +56,120 @@ def private_key_from_bytes(raw: bytes) -> nacl.signing.SigningKey:
     return nacl.signing.SigningKey(raw)
 
 
-def get_public_key_hex(key: nacl.signing.SigningKey) -> str:
-    return key.verify_key.encode(nacl.encoding.HexEncoder).decode()
+def public_key(key: nacl.signing.SigningKey) -> bytes:
+    return bytes(key.verify_key)
 
 
-# ---------------------------------------------------------------------------
-# Sign / verify — generic
-# ---------------------------------------------------------------------------
-
-
-def _sign(data: bytes, key: nacl.signing.SigningKey) -> str:
-    """Returns 64-byte Ed25519 signature as hex string."""
-    return key.sign(data).signature.hex()
-
-
-def _verify(data: bytes, sig_hex: str, pubkey_hex: str) -> bool:
-    """Returns False on any error (bad sig, bad hex, wrong key)."""
+def _verify(author: bytes, message: bytes, sig: bytes) -> bool:
+    # libsodium refuses the same special cases (keys of small order and so on)
+    # as the Rust version. OpenSSL doesn't, so don't swap the library.
     try:
-        vk = nacl.signing.VerifyKey(bytes.fromhex(pubkey_hex), encoder=nacl.encoding.RawEncoder)
-        vk.verify(data, bytes.fromhex(sig_hex))
-        return True
-    except Exception as e:
-        logger.debug("Signature verification failed: %s", e)
+        nacl.bindings.crypto_sign_open(sig + message, author)
+    except (nacl.exceptions.BadSignatureError, nacl.exceptions.ValueError):
         return False
+    return True
+
+
+def sign_payload(key: nacl.signing.SigningKey, payload: bytes) -> bytes:
+    return key.sign(RECORD_CONTEXT + payload).signature
+
+
+def verify_payload(author: bytes, payload: bytes, sig: bytes) -> bool:
+    return _verify(author, RECORD_CONTEXT + payload, sig)
+
+
+def sign_member_proof(key: nacl.signing.SigningKey, group_id: bytes, peer_id: bytes) -> bytes:
+    """Shows which member is behind a device."""
+    return key.sign(PEER_CONTEXT + group_id + peer_id).signature
+
+
+def verify_member_proof(member: bytes, sig: bytes, group_id: bytes, peer_id: bytes) -> bool:
+    return _verify(member, PEER_CONTEXT + group_id + peer_id, sig)
 
 
 # ---------------------------------------------------------------------------
-# Record sign / verify
-# Each model has canonical_bytes() which excludes local-only fields.
+# Group
 # ---------------------------------------------------------------------------
 
 
-def sign_record(record, key: nacl.signing.SigningKey) -> str:
-    """Generic: sign any model that has canonical_bytes()."""
-    return _sign(record.canonical_bytes(), key)
+def generate_group_secret() -> bytes:
+    return nacl.utils.random(32)
 
 
-def verify_record(record, pubkey_hex: str) -> bool:
-    """Generic: verify signature on any model with canonical_bytes()."""
-    if not record.signature:
-        logger.warning("Missing signature on %s", type(record).__name__)
-        return False
-    ok = _verify(record.canonical_bytes(), record.signature, pubkey_hex)
-    if not ok:
-        logger.warning(
-            "Invalid signature on %s %s", type(record).__name__, getattr(record, "id", "")[:8]
+def _expand(prk: bytes, info: bytes, length: int) -> bytes:
+    """HKDF-Expand (RFC 5869); one block is enough for all our keys."""
+    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()[:length]
+
+
+@dataclass(frozen=True)
+class GroupKeys:
+    """
+    All keys of a group. The currency is part of the derivation: the same
+    secret with another currency is another group, so nobody can misread amounts.
+    """
+
+    secret: bytes = field(repr=False)
+    currency: str
+    id: bytes = field(init=False)
+    message_key: bytes = field(init=False, repr=False)
+    _prk: bytes = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if len(self.secret) != 32:
+            raise ValueError("the group secret must have 32 bytes")
+        prk = hmac.new(HKDF_SALT, self.secret + self.currency.encode(), hashlib.sha256).digest()
+        object.__setattr__(self, "_prk", prk)
+        object.__setattr__(self, "id", _expand(prk, b"group-id", 16))
+        object.__setattr__(self, "message_key", _expand(prk, b"message-key", 32))
+
+    def dht_multihash(self, day: int) -> bytes:
+        """Key of the entry in the public DHT; `day` counts UTC days since 1970."""
+        return b"\x12\x20" + _expand(self._prk, b"dht" + day.to_bytes(4), 32)
+
+    def seal(
+        self, sender: bytes, receiver: bytes, plaintext: bytes, request_nonce: bytes | None = None
+    ) -> bytes:
+        """
+        Encrypts a message for exactly this sender and receiver. A response is
+        also bound to its request by the nonce (first 24 bytes) of the latter.
+        """
+        nonce = nacl.utils.random(NONCE_LEN)
+        aad = _message_aad(sender, receiver, request_nonce)
+        return nonce + nacl.bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
+            plaintext, aad, nonce, self.message_key
         )
-    return ok
+
+    def open(
+        self, sender: bytes, receiver: bytes, sealed: bytes, request_nonce: bytes | None = None
+    ) -> bytes:
+        """Raises CryptoError alike for a foreign group, a wrong context and changed bytes."""
+        aad = _message_aad(sender, receiver, request_nonce)
+        try:
+            return nacl.bindings.crypto_aead_xchacha20poly1305_ietf_decrypt(
+                sealed[NONCE_LEN:], aad, sealed[:NONCE_LEN], self.message_key
+            )
+        except (nacl.exceptions.CryptoError, nacl.exceptions.TypeError, ValueError) as e:
+            raise CryptoError("the message does not belong to this group, peer or request") from e
 
 
-# Convenience aliases for backward compat and clarity
-def sign_expense(expense, key):
-    return sign_record(expense, key)
-
-
-def sign_settlement(s, key):
-    return sign_record(s, key)
-
-
-def sign_comment(c, key):
-    return sign_record(c, key)
-
-
-def sign_split(s, key):
-    return sign_record(s, key)
-
-
-def sign_attachment(a, key):
-    return sign_record(a, key)
-
-
-def sign_user(u, key):
-    return sign_record(u, key)
-
-
-def verify_expense(expense):
-    return verify_record(expense, expense.author_pubkey)
-
-
-def verify_settlement(s):
-    return verify_record(s, s.author_pubkey)
-
-
-def verify_comment(c):
-    return verify_record(c, c.author_pubkey)
-
-
-def verify_split(s):
-    return verify_record(s, s.author_pubkey)
-
-
-def verify_attachment(a):
-    return verify_record(a, a.author_pubkey)
-
-
-def verify_user(u):
-    return verify_record(u, u.public_key)
+def _message_aad(sender: bytes, receiver: bytes, request_nonce: bytes | None) -> bytes:
+    peers = b"".join(len(p).to_bytes(2) + p for p in (sender, receiver))
+    direction = b"\0" if request_nonce is None else b"\1" + request_nonce
+    return MESSAGE_CONTEXT + peers + direction
 
 
 # ---------------------------------------------------------------------------
-# Wire encryption / decryption
-# Records are encrypted for transport only — DB stores plain fields.
+# Hashes
 # ---------------------------------------------------------------------------
 
 
-def encrypt_record(record, group_key: bytes) -> bytes:
-    """
-    Serializes record.to_wire_dict() to JSON and encrypts with SecretBox.
-    Returns nonce(24) + ciphertext + MAC(16).
-    """
-    data = json.dumps(record.to_wire_dict(), ensure_ascii=False).encode()
-    return bytes(_box(group_key).encrypt(data))
-
-
-def decrypt_record[T](blob: bytes, group_key: bytes, record_type: type[T]) -> T | None:
-    """
-    Decrypts a wire blob and reconstructs the record via from_wire_dict().
-    Returns None on any error (wrong key, tampered data, missing fields).
-    record_type must have a from_wire_dict() classmethod.
-    """
-    try:
-        data = _box(group_key).decrypt(blob)
-        return record_type.from_wire_dict(json.loads(data))  # type: ignore[attr-defined]
-    except Exception as e:
-        logger.warning("decrypt_record(%s) failed: %s", record_type.__name__, e)
-        return None
-
-
-# ---------------------------------------------------------------------------
-# File attachment chunk encryption
-# ---------------------------------------------------------------------------
-
-
-def encrypt_chunk(data: bytes, group_key: bytes) -> bytes:
-    """Encrypts one file chunk. Returns nonce(24)+ciphertext+MAC(16)."""
-    return bytes(_box(group_key).encrypt(data))
-
-
-def decrypt_chunk(blob: bytes, group_key: bytes) -> bytes:
-    """Decrypts one file chunk. Raises on failure."""
-    return bytes(_box(group_key).decrypt(blob))
-
-
-# ---------------------------------------------------------------------------
-# File hashing
-# ---------------------------------------------------------------------------
-
-
-def hash_file(file_path: str) -> str:
-    """SHA-256 hex digest of a file (chunked for large files)."""
+def sha256(*parts: bytes) -> bytes:
     h = hashlib.sha256()
-    with Path(file_path).open("rb") as f:
-        while chunk := f.read(8192):
-            h.update(chunk)
-    return h.hexdigest()
+    for part in parts:
+        h.update(part)
+    return h.digest()
 
 
-def hash_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def mime_type_from_path(path: str) -> str:
-    return {
-        ".pdf": "application/pdf",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-    }.get(Path(path).suffix.lower(), "application/octet-stream")
+def hash_file(path: Path) -> bytes:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").digest()

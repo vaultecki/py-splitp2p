@@ -1,18 +1,18 @@
 # SplitP2P
 
-A prototype for splitting shared expenses on a group trip without a
-central server: each device runs a local libp2p node, expenses/settlements
-sync over GossipSub, and a 32-byte group key (shared via QR code) both
-encrypts the data and identifies the group.
+Splits shared expenses in a group without a central server and without
+accounts. Every device holds all data of its groups and syncs directly with
+the other members' devices. An invitation (QR code or text) is all it takes to
+join.
 
-Built as a Python/Tkinter desktop app. A Kotlin/Android port is a stated
-goal, not something that exists yet — see [Kotlin/Android Roadmap](#kotlinandroid-roadmap).
+This is the Python/Tkinter desktop version. It speaks the same protocol as the
+Rust version of SplitP2P: devices of both kinds can be members of the same
+group. The Rust version's `docs/SPEC.md` is the authoritative description of
+data format and protocol; this file only gives an overview.
 
-**Status:** working prototype, exercised through a pytest suite covering the
-core logic (ledger, models, crypto, storage, currency) and the GUI dialogs
-that were easiest to get wrong. Sync between two nodes is tested on one
-machine; two physical devices and connections over the internet are not — see
-[Known issues](#known-issues) before relying on it.
+**Status:** working prototype. Syncing with the Rust version has been tried out
+in both directions on one machine. Two physical devices and connections over
+the internet are not tested yet, see [Known issues](#known-issues).
 
 ---
 
@@ -55,58 +55,83 @@ mypy .
 pytest
 ```
 
-`tests/test_smoke_app.py` starts the real app end-to-end (real P2P
-networking, hits the internet) and is excluded from the default `pytest` run
-and the pre-push hook; run it explicitly with `pytest -m smoke` before
-relying on a release.
+`tests/test_smoke_app.py` lets the real app sync with a second device over
+the real network. It also fetches exchange rates, so it is excluded from the
+default `pytest` run and the pre-push hook; run it explicitly with
+`pytest -m smoke` before relying on a release.
+
+`tests/data/test-vectors.json` comes from the Rust version and must not be
+edited: it pins down keys, encodings, signatures and splits byte by byte.
 
 The same four checks run in CI on every push/PR to `main`
-(`.github/workflows/ci.yml`) — not yet verified end-to-end on an actual
-GitHub Actions runner, since tkinter availability there is a known rough
-edge (see the workflow's comments).
+(`.github/workflows/ci.yml`).
 
 ---
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────┐
-│  gui.py         Tkinter UI + App logic          │
-│  models.py      Expense, Settlement, Comment    │
-│  ledger.py      Debt calculation (integer)      │
-│  crypto.py      Ed25519 + SecretBox (pynacl)    │
-│  storage.py     SQLite + CRDT merge             │
-│  network.py     libp2p GossipSub + delta sync   │
-│  discovery.py   Finding peers: mDNS, DHT, UPnP  │
-│  currency.py    Exchange rate fetching          │
-│  config_manager.py  JSON config, platform paths │
-└─────────────────────────────────────────────────┘
-```
+| Module | Purpose |
+|--------|---------|
+| `gui.py`, `dialogs.py`, `reports.py`, `widgets.py` | Tkinter: main window, dialogs, charts/export/log, building blocks |
+| `views.py` | What the GUI shows of a group, independent of Tkinter |
+| `ledger.py`, `currency.py` | Splits, balances, settlements; amounts and exchange rates |
+| `storage.py`, `state.py` | SQLite database; which version of a record counts |
+| `records.py`, `messages.py`, `invite.py`, `wire.py` | Data format: records, messages, invitations, CBOR |
+| `crypto.py` | Keys, signatures, encryption |
+| `sync.py` | The sync protocol as a state machine, without any sockets |
+| `network.py`, `discovery.py` | libp2p node; finding devices: mDNS, DHT, UPnP |
+| `attachments.py` | Receipts: checking, scaling, storing |
+| `config_manager.py` | Configuration file |
 
-### No server, no account
+One network node serves all groups of a device, also those not open at the
+moment. It runs in a thread of its own.
 
-- Each device runs a full libp2p node
-- mDNS for local network discovery (no router config needed)
-- Optional: discovery over the internet (see below)
-- Manual connect by `IP:port` where neither works
-- GossipSub for real-time sync
-- Delta history sync on peer connect (Lamport-clock based)
-- SQLite as local CRDT store — last-writer-wins with Lamport clocks
+### Records
+
+Expenses, payments, comments and members are *records*, each signed by its
+author (Ed25519). Only the author can change or delete a record; everybody
+else can comment on it. A change replaces the whole record, including its
+splits, under a higher revision. If two versions have the same revision, the
+one with the larger SHA-256 hash counts, so all devices agree no matter in
+which order they receive them. Clocks play no role. A deletion is a new
+version without content.
+
+Received data is checked strictly (signature, encoding, limits, sums) before
+it is stored or passed on.
+
+### Amounts
+
+All amounts are integers in the smallest unit of the currency (cents for EUR,
+yen for JPY); nothing is calculated with floating point numbers. An expense in
+a foreign currency stores the amount in the group's currency plus the original
+amount and the rate used, so later rates never change a balance.
+
+### Syncing
+
+Two connected devices compare a checksum of their records per group. Only if
+it differs do they exchange a summary and fetch what is missing. New records
+are also pushed at once to all connected members. Attachments are fetched in
+pieces and continue after an interruption.
+
+Messages go over the libp2p protocol `/splitp2p/sync/2`: length (4 bytes,
+big-endian), then the message, encrypted with a key derived from the group
+secret and bound to sender, receiver and request. Whoever doesn't have the
+secret gets no answer, not even that the group exists here.
 
 ### Finding other members
 
-**Local network (always on).** Each device announces its addresses via mDNS,
-tagged with a hash of the group's topic, and connects to devices of the same
-group. The app listens on TCP port 8000 or, if that is in use, the next free
-one, so several instances can run on one machine.
+**Local network (always on).** mDNS, compatible with rust-libp2p. It announces
+only the device, not its groups. The app picks a random TCP port between
+10000 and 31999 at the first start and keeps it, so addresses stay valid.
 
-**Manually.** "Connect to peer" takes the `IP:port` shown in the same dialog on
-the other device. The peer id is optional; it is read from the handshake. If a
-firewall is active, allow incoming TCP on that port.
+**Manually.** "Connect" takes the `IP:port` shown in the same dialog on the
+other device, or a full address like
+`/ip4/192.168.1.42/tcp/12345/p2p/12D3KooW...`, which the Rust version needs.
+If a firewall is active, allow incoming TCP on that port.
 
 **Internet (off by default, in the settings).** Devices meet in the public
-IPFS DHT under a key derived from the secret group key, so outsiders can't
-look the group up. Note that this
+IPFS DHT under a key derived from the group secret, which changes daily.
+Outsiders can't look the group up. Note that this
 - publishes the device's IP address to DHT nodes (strangers' computers),
 - asks the router via UPnP to forward the port,
 - needs at least one member who is reachable from the internet: through UPnP,
@@ -114,244 +139,43 @@ look the group up. Note that this
   is no relay and no hole punching, so two devices that are both behind
   carrier-grade NAT (typical for mobile networks) can't connect.
 
-Finding each other takes about a minute.
-
-Only devices in the same group count as peers.
-
-### Amounts
-
-All amounts are stored as integers in the **smallest currency unit**
-(cents for EUR/USD, yen for JPY). The GUI converts user-entered decimal
-amounts via `to_minor()` before they're saved, and back via `from_minor()`
-when displaying or editing them.
-
-Conversion helpers in `models.py`:
-```python
-to_minor(12.50, "EUR")  # → 1250
-from_minor(1250, "EUR")  # → 12.5
-format_amount(1250, "EUR")  # → "12.50"
-```
-
 ---
 
-## Wire Format 1.0
+## Security
 
-### QR Code Payload (v3)
+| Purpose | Algorithm |
+|---------|-----------|
+| Signing records | Ed25519 |
+| Encrypting messages | XChaCha20-Poly1305 |
+| Deriving group id and keys | HKDF-SHA256 from the 32-byte group secret |
+| Connections | Noise (libp2p) |
+| Attachments | identified and checked by SHA-256 |
 
-Members join a group by scanning a QR code. The payload is
-base64-encoded JSON:
-
-```json
-{
-  "v":        3,
-  "name":     "IslandTrip",
-  "key":      "a3f1...64 hex chars...9b2e",
-  "topic":    "550e8400-e29b-41d4-a716-446655440000",
-  "currency": "EUR"
-}
-```
-
-| Field      | Type   | Description |
-|------------|--------|-------------|
-| `v`        | int    | Payload version — must be `3` |
-| `name`     | string | Human-readable group name |
-| `key`      | string | 32-byte SecretBox key as 64 hex chars |
-| `topic`    | string | UUID v4 — P2P routing topic, not secret |
-| `currency` | string | ISO 4217 currency code (e.g. `"EUR"`) |
-
-The `key` is the only secret. The `topic` UUID is used to identify
-the group in the P2P mesh (`splitp2p-{topic}` as GossipSub topic string)
-and can be logged/shared safely.
-
-### GossipSub Packets
-
-All packets are published to topic `splitp2p-{topic-uuid}` as UTF-8 JSON.
-Expense/settlement/comment/split/attachment records are SecretBox-encrypted
-before publishing; the encrypted blob is hex-encoded into the `data` field.
-
-**Expense / Settlement / Comment / Split / Attachment:**
-```json
-{
-  "type":      "expense",
-  "id":        "<author key prefix>-<uuid>",
-  "timestamp": 1712345678,
-  "data":      "hex-encoded encrypted record"
-}
-```
-`type` is one of `expense`, `settlement`, `comment`, `split`, `attachment`.
-
-**User announce (identity):**
-```json
-{
-  "type":      "user",
-  "user_data": { "public_key": "...", "name": "Alice", "group_id": "...",
-                 "timestamp": 1712345678, "lamport_clock": 3, "signature": "" },
-  "signature": "Ed25519 signature over user_data's canonical bytes"
-}
-```
-
-User packets are **not encrypted** — display names are visible to anyone
-who knows the topic UUID. Everything else requires the group key to decrypt.
-
-### History Sync Protocol (v1.0)
-
-Stream protocol on `/splitp2p/history/1.0`.
-Triggered on peer connect — bidirectional delta sync.
-
-**Step 1 — Client → Server (request, terminated by a newline):**
-```json
-{
-  "topic": "splitp2p-{uuid}",
-  "known": {
-    "expenses":    {"<id>": <lamport_clock>, ...},
-    "settlements": {"<id>": <lamport_clock>, ...},
-    "comments":    {"<id>": <lamport_clock>, ...},
-    "splits":      {"<id>": <lamport_clock>, ...},
-    "attachments": {"<id>": <lamport_clock>, ...},
-    "users":       {"<pubkey>:<group_id>": <lamport_clock>, ...}
-  }
-}
-```
-
-The client sends its complete Lamport clock map. The server sends back
-only records the client does not have, or has an older version of.
-
-**Step 2 — Server → Client (response):**
-
-Line-delimited JSON packets, one per record (same shapes as the GossipSub
-packets above):
-```
-{"type":"expense","id":"...","data":"hex"}
-{"type":"settlement","id":"...","data":"hex"}
-{"type":"lamport_map","map":{"expenses":{...},"settlements":{...},...}}
-
-```
-
-The `lamport_map` packet contains the server's own state. The client
-uses this to push back any records the server is missing (via GossipSub).
-A blank line signals end of stream.
-
-**Step 3 — Client → Server (push-back):**
-
-Records the server is missing are pushed via GossipSub broadcast
-(not a direct stream) with a small delay between packets.
-
-### File Transfer Protocol
-
-Binary stream protocol on `/splitp2p/files/1.0`.
-
-**Request:** client sends the 64-char lowercase hex SHA-256 of the file.
-Anything else is refused, as is any file that isn't an active attachment of
-an active expense in the current group.
-
-**Response:** server sends encrypted chunks, then an EOF sentinel:
-```
-[4-byte big-endian length][nonce(24) + ciphertext + MAC(16)]
-[4-byte big-endian length][nonce(24) + ciphertext + MAC(16)]
-...
-\x00\x00\x00\x00   ← EOF sentinel (length = 0)
-```
-
-Each chunk is individually encrypted with SecretBox using the group key.
-The SHA-256 of the decrypted file is verified against the requested hash.
-
-### Encrypted Blob Format
-
-SecretBox (XSalsa20-Poly1305) output:
-```
-[nonce: 24 bytes][ciphertext][MAC: 16 bytes]
-```
-
-The nonce is randomly generated per encryption. The blob is opaque —
-without the 32-byte group key, neither content nor plaintext length
-can be determined.
-
-### Signatures
-
-Every expense, settlement, split, comment, attachment, and user record is
-signed with the author's Ed25519 private key. Each model's `canonical_bytes()`
-method returns a deterministic byte representation of its synced fields
-(local-only fields, e.g. `Attachment.is_stored`, are excluded) for signing.
-The signature is stored inside the encrypted blob for most record types;
-user records are signed but sent in the clear (see above).
-
-Beyond the signature, a receiver enforces:
-- Records must belong to the current group.
-- A record's id must have been issued by its author. It has the form
-  `<first 32 hex chars of the author's public key>-<uuid4>`, so nobody can
-  occupy the id of someone else's record. For splits and attachments the same
-  applies to the id of their expense.
-- Only a record's original author can change or delete it.
-- Splits are signed by the expense's author (even if someone else paid, see
-  `payer_key`) and carry the Lamport clock of the expense version they belong
-  to. Splits of older versions are discarded.
-- Attachments must be signed by the author of their expense. Removing or
-  replacing one publishes a tombstone (`is_deleted = 1`).
-
----
-
-## Cryptography
-
-| Primitive       | Algorithm              | Library  | Purpose |
-|-----------------|------------------------|----------|---------|
-| Signing         | Ed25519                | pynacl   | Author authentication |
-| Encryption      | XSalsa20-Poly1305      | pynacl   | Group data confidentiality |
-| Key             | 32 random bytes        | pynacl   | SecretBox key |
-| Transport       | Noise (XX pattern)     | libp2p   | P2P connection security |
-| File hash       | SHA-256                | stdlib   | Attachment integrity |
-
-No passwords, no KDF. The 32-byte group key is the secret —
-generated once at group creation, shared via QR code.
-
-The libp2p Noise transport provides an additional encryption layer
-for all P2P connections — the SecretBox layer encrypts at rest and
-ensures only group members can read the data regardless of transport.
-
-⚠️ **The user's own Ed25519 private key is stored unencrypted.**
-`config_manager.py` writes it as plain hex (`private_key_hex`) into
-`config.json` in the OS config directory (e.g. `~/.config/SplitP2P/config.json`
-on Linux) with no OS keychain integration and no passphrase. Anyone with
-read access to that file can impersonate the user's identity
-in any group they're a member of. On Linux/macOS the config file and the
-database (which holds the group keys) are therefore restricted to their
-owner (mode 600). This is separate from the group key
-(which is meant to be shared) — it's the per-device signing key, and it
-currently has no protection at rest beyond those file permissions.
-
----
-
-## CRDT Merge
-
-Only the original author can write a record, so conflicts can only arise
-between versions by the same author (`storage._wins`):
-
-1. **Lamport clock** — higher wins
-2. **Timestamp** — higher wins (tiebreak)
-
-Deletes are implemented as tombstones (`is_deleted = 1`) and win or lose
-against other writes using the exact same comparison — a
-tombstone is not automatically prioritized, it just competes as a normal
-write with whatever Lamport clock it carries.
+- Whoever has the invitation can read everything in the group and join it.
+  Members can't be removed again.
+- **The database and the private key are not encrypted on the device.** On
+  Linux/macOS only their owner can read them (mode 600). Whoever can read
+  `~/.config/SplitP2P/config.json` can act in the user's name.
+- Location and other metadata are removed from photos when they are attached.
+  PDFs are attached unchanged.
 
 ---
 
 ## Known issues
 
-- All devices of a group must run the same version: the history request is now
-  newline-terminated, so older clients can't fetch history from newer ones,
-  and records from older versions are refused (see below).
-- Records created before ids were bound to their author (plain UUIDs) stay
-  visible on the device that has them, but other devices refuse them, even
-  after editing. Delete and re-create them if they should sync.
+- **Groups of versions before the common format can't be taken over.** The app
+  leaves an old database untouched and starts a new one next to it
+  (`splitp2p-v2.db`). Create the groups again and invite the members anew.
 - **Not tested yet: two physical devices, and a connection over the
-  internet.** History sync, live updates, file transfer, mDNS and connecting
-  by `IP:port` are tested between nodes on one machine, and announcing/finding
-  a device in the public DHT works. See
+  internet.** See
   [`docs/manual-p2p-test-checklist.md`](docs/manual-p2p-test-checklist.md)
   for a checklist to work through with two devices.
-- A device gets a new peer id on every start. Others find it again through
-  discovery; after a manual connect, connect again.
-- Groups from very old versions (password instead of key) can't be opened.
-- Camera QR scanning depends on `opencv-python`; if it's not installed the
-  "Scan camera" button is simply hidden (falls back to image-file import or
-  pasting the base64 text).
+- Differences to the Rust version: connections only over TCP, not QUIC, and
+  finding members over the internet has to be switched on.
+- The Rust version doesn't hand out attachments yet. They only arrive from
+  Python devices.
+- Don't use the same `config.json` on two devices at the same time: changes to
+  the same record could overwrite each other. Take part with a second name
+  instead.
+- Camera QR scanning depends on `opencv-python`; without it the "Scan camera"
+  button is hidden, and invitations are pasted as text.

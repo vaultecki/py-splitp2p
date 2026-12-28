@@ -1,112 +1,68 @@
-from dataclasses import dataclass
+import pytest
 
 import crypto
-from models import Expense
+from crypto import CryptoError, GroupKeys
 
 
-@dataclass
-class FakeRecord:
-    payload: str
-    signature: str = ""
-
-    def canonical_bytes(self) -> bytes:
-        return self.payload.encode()
-
-
-def test_generate_and_roundtrip_private_key():
+def test_private_key_round_trip():
     key = crypto.generate_private_key()
-    raw = crypto.private_key_to_bytes(key)
-    restored = crypto.private_key_from_bytes(raw)
-    assert crypto.get_public_key_hex(restored) == crypto.get_public_key_hex(key)
+    restored = crypto.private_key_from_bytes(crypto.private_key_to_bytes(key))
+    assert crypto.public_key(restored) == crypto.public_key(key)
 
 
-def test_sign_and_verify_record_roundtrip():
-    key = crypto.generate_private_key()
-    pubkey_hex = crypto.get_public_key_hex(key)
-    record = FakeRecord(payload="hello world")
-    record.signature = crypto.sign_record(record, key)
-    assert crypto.verify_record(record, pubkey_hex)
+def test_signatures_cover_payload_and_author():
+    key, other = crypto.generate_private_key(), crypto.generate_private_key()
+    sig = crypto.sign_payload(key, b"payload")
+    assert crypto.verify_payload(crypto.public_key(key), b"payload", sig)
+    assert not crypto.verify_payload(crypto.public_key(key), b"payloaD", sig)
+    assert not crypto.verify_payload(crypto.public_key(other), b"payload", sig)
+    assert not crypto.verify_payload(crypto.public_key(key), b"payload", sig[:-1])
+    # A signed payload can't be passed off as proof of membership or vice versa
+    proof = crypto.sign_member_proof(key, b"g" * 16, b"peer")
+    assert crypto.verify_member_proof(crypto.public_key(key), proof, b"g" * 16, b"peer")
+    assert not crypto.verify_member_proof(crypto.public_key(key), proof, b"g" * 16, b"other")
+    assert not crypto.verify_payload(crypto.public_key(key), b"g" * 16 + b"peer", proof)
 
 
-def test_verify_fails_on_tampered_data():
-    key = crypto.generate_private_key()
-    pubkey_hex = crypto.get_public_key_hex(key)
-    record = FakeRecord(payload="hello world")
-    record.signature = crypto.sign_record(record, key)
-    record.payload = "tampered"
-    assert not crypto.verify_record(record, pubkey_hex)
+def test_keys_of_small_order_are_refused():
+    # The neutral element "signs" everything for libraries that allow it
+    neutral = b"\x01" + bytes(31)
+    assert not crypto.verify_payload(neutral, b"payload", neutral + bytes(32))
 
 
-def test_verify_fails_with_wrong_key():
-    key = crypto.generate_private_key()
-    other_pubkey_hex = crypto.get_public_key_hex(crypto.generate_private_key())
-    record = FakeRecord(payload="hello world")
-    record.signature = crypto.sign_record(record, key)
-    assert not crypto.verify_record(record, other_pubkey_hex)
+def test_group_keys_depend_on_secret_and_currency():
+    keys = GroupKeys(b"s" * 32, "EUR")
+    assert keys.id != GroupKeys(b"s" * 32, "USD").id
+    assert keys.message_key != GroupKeys(b"t" * 32, "EUR").message_key
+    assert keys.dht_multihash(1)[:2] == b"\x12\x20"
+    assert keys.dht_multihash(1) != keys.dht_multihash(2)
+    assert "ssss" not in repr(keys)
+    with pytest.raises(ValueError):
+        GroupKeys(b"short", "EUR")
 
 
-def test_verify_fails_on_missing_signature():
-    record = FakeRecord(payload="hello world", signature="")
-    assert not crypto.verify_record(record, "deadbeef")
+def test_messages_are_bound_to_peers_direction_and_request():
+    keys = GroupKeys(b"s" * 32, "EUR")
+    request = keys.seal(b"a", b"b", b"hello")
+    assert keys.open(b"a", b"b", request) == b"hello"
+    response = keys.seal(b"b", b"a", b"hi", request[:24])
+    assert keys.open(b"b", b"a", response, request[:24]) == b"hi"
+    for args in (
+        (b"b", b"a", request),
+        (b"a", b"c", request),
+        (b"a", b"b", request, request[:24]),
+        (b"a", b"b", request[:-1]),
+        (b"a", b"b", b""),
+        (b"b", b"a", response, bytes(24)),
+        (b"b", b"a", response),
+    ):
+        with pytest.raises(CryptoError):
+            keys.open(*args)
+    with pytest.raises(CryptoError):
+        GroupKeys(b"t" * 32, "EUR").open(b"a", b"b", request)
 
 
-def test_verify_expense_uses_author_pubkey():
-    key = crypto.generate_private_key()
-    pubkey_hex = crypto.get_public_key_hex(key)
-    exp = Expense.create(group_id="g1", description="Dinner", amount=1000, author_pubkey=pubkey_hex)
-    exp.signature = crypto.sign_expense(exp, key)
-    assert crypto.verify_expense(exp)
-
-
-def test_encrypt_decrypt_record_roundtrip():
-    group_key = crypto.generate_group_key()
-    key = crypto.generate_private_key()
-    exp = Expense.create(
-        group_id="g1",
-        description="Taxi",
-        amount=2500,
-        author_pubkey=crypto.get_public_key_hex(key),
-    )
-    blob = crypto.encrypt_record(exp, group_key)
-    restored = crypto.decrypt_record(blob, group_key, Expense)
-    assert restored is not None
-    assert restored.description == "Taxi"
-    assert restored.amount == 2500
-
-
-def test_decrypt_record_returns_none_with_wrong_key():
-    group_key = crypto.generate_group_key()
-    wrong_key = crypto.generate_group_key()
-    key = crypto.generate_private_key()
-    exp = Expense.create(
-        group_id="g1", description="Taxi", amount=2500, author_pubkey=crypto.get_public_key_hex(key)
-    )
-    blob = crypto.encrypt_record(exp, group_key)
-    assert crypto.decrypt_record(blob, wrong_key, Expense) is None
-
-
-def test_encrypt_decrypt_chunk_roundtrip():
-    group_key = crypto.generate_group_key()
-    data = b"some file bytes here"
-    blob = crypto.encrypt_chunk(data, group_key)
-    assert crypto.decrypt_chunk(blob, group_key) == data
-
-
-def test_hash_bytes_is_sha256_hex():
-    import hashlib
-
-    data = b"hello"
-    assert crypto.hash_bytes(data) == hashlib.sha256(data).hexdigest()
-
-
-def test_hash_file_matches_hash_bytes(tmp_path):
-    data = b"some file contents" * 1000  # bigger than the 8192-byte chunk size
-    f = tmp_path / "sample.bin"
-    f.write_bytes(data)
-    assert crypto.hash_file(str(f)) == crypto.hash_bytes(data)
-
-
-def test_mime_type_from_path():
-    assert crypto.mime_type_from_path("photo.PNG") == "image/png"
-    assert crypto.mime_type_from_path("doc.pdf") == "application/pdf"
-    assert crypto.mime_type_from_path("archive.zip") == "application/octet-stream"
+def test_hash_file_matches_sha256(tmp_path):
+    path = tmp_path / "f"
+    path.write_bytes(b"x" * 100_000)
+    assert crypto.hash_file(path) == crypto.sha256(b"x" * 60_000, b"x" * 40_000)

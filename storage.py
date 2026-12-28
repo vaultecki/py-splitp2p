@@ -2,886 +2,702 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-storage.py — SQLite persistence layer
+Storage in SQLite and merging of records.
 
-Schema design:
-  - Fully normalized, no blobs. Encryption lives above this layer.
-  - group_id on every synced table — supports multiple groups per device.
-  - Lamport clocks + author_pubkey on every synced record for CRDT merge.
-  - Local-only fields (is_stored, group_info, comments_system) are never
-    included in canonical_bytes() / signatures / network sync.
-  - group_info: written once from QR code, never synced, never modified.
+The table `records` is the only source of synced data. Everything shown is
+computed from it; expenses, payments and comments have no tables of their own.
+The tables are the same as in the Rust version.
 
-Sync status:
-  group_info       local-only
-  users            synced
-  expenses         synced
-  split            synced (child of expense, no is_deleted)
-  settlements      synced
-  comments_user    synced
-  comments_system  local-only
-  attachments      synced (is_stored is local-only)
-  exchange_rates   local-only
+Every write compares and stores in one transaction. The state in memory follows
+only after the commit, so a failure changes neither. A Store may be used from
+several threads; a second process is refused.
 """
 
+from __future__ import annotations
+
 import contextlib
+import enum
 import logging
 import os
+import secrets
 import sqlite3
+import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from crypto import GroupKeys, generate_group_secret, public_key, sha256
+from currency import DECIMALS
+from invite import Invite
+from records import (
+    COMMENT,
+    KINDS,
+    MAX_NAME,
+    MAX_REV,
+    MEMBER_ID,
+    Comment,
+    Content,
+    Expense,
+    Member,
+    Record,
+    RecordKey,
+    Settlement,
+    ValidationError,
+    check_signed,
+    clean,
+    is_line,
+    sign_record,
+    validate,
+)
+from state import GroupState
+
+if TYPE_CHECKING:
+    from nacl.signing import SigningKey
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = ""
-STORAGE_DIR = ""
+SCHEMA_VERSION = 1
+MAX_RECORDS = 50_000  # protects against overload; not part of validation
 
+_SCHEMA = """
+CREATE TABLE profile (                 -- exactly one row, never transmitted
+  id INTEGER PRIMARY KEY CHECK (id = 0),
+  public_key BLOB NOT NULL, name TEXT NOT NULL
+) STRICT;
 
-_DDL = """
-CREATE TABLE IF NOT EXISTS group_info (
-    group_id  TEXT PRIMARY KEY,
-    name      TEXT NOT NULL,
-    currency  TEXT NOT NULL,
-    group_key TEXT NOT NULL
-);
+CREATE TABLE groups (                  -- local data, from the invitation
+  group_id BLOB PRIMARY KEY, secret BLOB NOT NULL, currency TEXT NOT NULL,
+  name TEXT NOT NULL, created_at INTEGER NOT NULL
+) STRICT;
 
-CREATE TABLE IF NOT EXISTS users (
-    public_key    TEXT    NOT NULL,
-    group_id      TEXT    NOT NULL,
-    name          TEXT    NOT NULL,
-    timestamp     INTEGER NOT NULL DEFAULT 0,
-    lamport_clock INTEGER NOT NULL DEFAULT 0,
-    signature     TEXT    NOT NULL,
-    PRIMARY KEY (public_key, group_id)
-);
+CREATE TABLE group_members (           -- derived from records
+  group_id BLOB NOT NULL REFERENCES groups ON DELETE CASCADE,
+  public_key BLOB NOT NULL, name TEXT NOT NULL,
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY (group_id, public_key)
+) STRICT, WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS expenses (
-    id                TEXT    PRIMARY KEY,
-    group_id          TEXT    NOT NULL,
-    timestamp         INTEGER NOT NULL,
-    expense_date      INTEGER NOT NULL DEFAULT 0,
-    lamport_clock     INTEGER NOT NULL DEFAULT 0,
-    author_pubkey     TEXT    NOT NULL,
-    is_deleted        INTEGER NOT NULL DEFAULT 0,
-    amount            INTEGER NOT NULL DEFAULT 0,
-    description       TEXT,
-    category          TEXT,
-    original_amount   INTEGER,
-    original_currency TEXT,
-    signature         TEXT    NOT NULL
-);
+CREATE TABLE records (                 -- all signed records as received
+  group_id BLOB NOT NULL REFERENCES groups ON DELETE CASCADE,
+  author BLOB NOT NULL, id BLOB NOT NULL,
+  kind INTEGER NOT NULL, rev INTEGER NOT NULL, deleted INTEGER NOT NULL,
+  row_hash BLOB NOT NULL, payload BLOB NOT NULL, sig BLOB NOT NULL,
+  received_at INTEGER NOT NULL,
+  PRIMARY KEY (group_id, author, id)
+) STRICT, WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS split (
-    id            TEXT    PRIMARY KEY,
-    belongs_to    TEXT    NOT NULL,
-    timestamp     INTEGER NOT NULL,
-    lamport_clock INTEGER NOT NULL DEFAULT 0,
-    author_pubkey TEXT    NOT NULL,
-    payer_key     TEXT    NOT NULL,
-    debtor_key    TEXT    NOT NULL,
-    amount        INTEGER NOT NULL DEFAULT 0,
-    signature     TEXT    NOT NULL
-);
+CREATE TABLE blobs (
+  group_id BLOB NOT NULL REFERENCES groups ON DELETE CASCADE,
+  hash BLOB NOT NULL, state INTEGER NOT NULL,
+  PRIMARY KEY (group_id, hash)
+) STRICT, WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS settlements (
-    id            TEXT    PRIMARY KEY,
-    group_id      TEXT    NOT NULL,
-    timestamp     INTEGER NOT NULL,
-    lamport_clock INTEGER NOT NULL DEFAULT 0,
-    author_pubkey TEXT    NOT NULL,
-    is_deleted    INTEGER NOT NULL DEFAULT 0,
-    from_key      TEXT    NOT NULL,
-    to_key        TEXT    NOT NULL,
-    amount        INTEGER NOT NULL DEFAULT 0,
-    settlement_date INTEGER NOT NULL DEFAULT 0,
-    original_amount   INTEGER,
-    original_currency TEXT,
-    note          TEXT,
-    signature     TEXT    NOT NULL
-);
+CREATE TABLE rates (
+  base TEXT NOT NULL, quote TEXT NOT NULL, rate TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL, PRIMARY KEY (base, quote)
+) STRICT;
 
-CREATE TABLE IF NOT EXISTS comments_user (
-    id            TEXT    PRIMARY KEY,
-    belongs_to    TEXT    NOT NULL,
-    timestamp     INTEGER NOT NULL,
-    lamport_clock INTEGER NOT NULL DEFAULT 0,
-    author_pubkey TEXT    NOT NULL,
-    is_deleted    INTEGER NOT NULL DEFAULT 0,
-    comment       TEXT,
-    signature     TEXT    NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS comments_system (
-    id         TEXT    PRIMARY KEY,
-    belongs_to TEXT    NOT NULL,
-    timestamp  INTEGER NOT NULL,
-    is_deleted INTEGER NOT NULL DEFAULT 0,
-    comment    TEXT
-);
-
-CREATE TABLE IF NOT EXISTS attachments (
-    id            TEXT    PRIMARY KEY,
-    belongs_to    TEXT    NOT NULL,
-    timestamp     INTEGER NOT NULL,
-    lamport_clock INTEGER NOT NULL DEFAULT 0,
-    author_pubkey TEXT    NOT NULL,
-    sha256        TEXT    NOT NULL,
-    filename      TEXT    NOT NULL,
-    mime          TEXT,
-    size          INTEGER,
-    is_stored     INTEGER NOT NULL DEFAULT 0,
-    is_deleted    INTEGER NOT NULL DEFAULT 0,
-    signature     TEXT    NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS exchange_rates (
-    base        TEXT    NOT NULL,
-    target      TEXT    NOT NULL,
-    rate        REAL    NOT NULL,
-    fetched_at  INTEGER NOT NULL,
-    next_fetch  INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (base, target)
-);
-
-CREATE INDEX IF NOT EXISTS idx_expenses_group    ON expenses(group_id, is_deleted, expense_date);
-CREATE INDEX IF NOT EXISTS idx_expenses_lamport  ON expenses(group_id, lamport_clock);
-CREATE INDEX IF NOT EXISTS idx_split_belongs     ON split(belongs_to);
-CREATE INDEX IF NOT EXISTS idx_settlements_group ON settlements(group_id, is_deleted);
-CREATE INDEX IF NOT EXISTS idx_comments_belongs  ON comments_user(belongs_to, is_deleted);
-CREATE INDEX IF NOT EXISTS idx_attach_belongs    ON attachments(belongs_to);
-CREATE INDEX IF NOT EXISTS idx_attach_sha256     ON attachments(sha256);
-CREATE INDEX IF NOT EXISTS idx_users_group       ON users(group_id);
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
 """
 
 
-def set_paths(db_path: str, storage_dir: str) -> None:
-    global DB_PATH, STORAGE_DIR
-    DB_PATH = db_path
-    STORAGE_DIR = storage_dir
-    Path(storage_dir).mkdir(parents=True, exist_ok=True)
-    logger.info("Paths set: db=%s  storage=%s", db_path, storage_dir)
+class StoreError(Exception):
+    """The message is meant for the user."""
 
 
-def init_db(db_path: str | None = None) -> sqlite3.Connection:
-    path = db_path or DB_PATH
-    conn = sqlite3.connect(path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(_DDL)
-    # Databases created before attachments had tombstones
-    if "is_deleted" not in {r["name"] for r in conn.execute("PRAGMA table_info(attachments)")}:
-        conn.execute("ALTER TABLE attachments ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
-    conn.commit()
-    if os.name == "posix" and Path(path).is_file():
-        # Holds the group keys (group_info) in plain text
-        with contextlib.suppress(OSError):
-            Path(path).chmod(0o600)
-    logger.info("DB ready: %s", path)
-    return conn
+class ForeignDatabaseError(StoreError):
+    """Not a database of this version, for example one of the old format."""
 
 
-@contextmanager
-def _conn() -> Iterator[sqlite3.Connection]:
-    c = sqlite3.connect(DB_PATH, check_same_thread=False)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA foreign_keys=ON")
+class AlreadyRunningError(StoreError):
+    pass
+
+
+class Outcome(enum.Enum):
+    """What became of a received record."""
+
+    NEW = enum.auto()
+    REPLACED = enum.auto()
+    REPLACED_OWN = enum.auto()  # an own record with other content was displaced
+    KNOWN = enum.auto()
+    STALE = enum.auto()
+    REJECTED = enum.auto()
+    GROUP_FULL = enum.auto()  # valid, but there is no room for it
+
+    @property
+    def is_new(self) -> bool:
+        return self in (Outcome.NEW, Outcome.REPLACED, Outcome.REPLACED_OWN)
+
+
+@dataclass(frozen=True)
+class GroupInfo:
+    keys: GroupKeys
+    name: str  # only local; other members may use another name
+    created_at: int
+
+    @property
+    def id(self) -> bytes:
+        return self.keys.id
+
+    @property
+    def currency(self) -> str:
+        return self.keys.currency
+
+    def invite(self) -> Invite:
+        return Invite.new(self.keys.secret, self.currency, self.name)
+
+
+@dataclass
+class _Group:
+    info: GroupInfo
+    state: GroupState
+
+
+def now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _row_hash(author: bytes, id_: bytes, sig: bytes, payload: bytes) -> bytes:
+    """Shows damage to the columns that the payload does not cover."""
+    return sha256(author, id_, sig, payload)
+
+
+def _lock(path: Path) -> Any:
+    """
+    Held as long as the app runs. Two instances with the same keys would look
+    like one device in two places.
+    """
+    file = path.with_name(path.name + ".lock").open("a")
     try:
-        yield c
-        c.commit()
-    except Exception:
-        c.rollback()
-        raise
-    finally:
-        c.close()
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        file.close()
+        raise AlreadyRunningError("SplitP2P is already running with this database.") from e
+    return file
 
 
-# ---------------------------------------------------------------------------
-# group_info — local-only
-# ---------------------------------------------------------------------------
+def _make_private(path: Path) -> None:
+    """The database holds the group secrets: only its owner may read it."""
+    if os.name != "posix":
+        return
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(FileNotFoundError):
+            path.with_name(path.name + suffix).chmod(0o600)
 
 
-def save_group_info(
-    db: sqlite3.Connection, group_id: str, name: str, currency: str, group_key: bytes
-) -> None:
-    db.execute(
-        "INSERT OR IGNORE INTO group_info(group_id,name,currency,group_key) VALUES(?,?,?,?)",
-        (group_id, name, currency, group_key.hex()),
-    )
-    db.commit()
+def _check_version(db: sqlite3.Connection) -> int:
+    """Returns 0 for an empty database."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if not 0 <= version <= SCHEMA_VERSION:
+        raise StoreError("The database was written by a newer version of the app. Please update.")
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+    if tables and (version == 0 or "records" not in tables):
+        raise ForeignDatabaseError("The file is not a database of this version of SplitP2P.")
+    return version
 
 
-def get_group_info(db: sqlite3.Connection, group_id: str) -> sqlite3.Row | None:
-    return db.execute("SELECT * FROM group_info WHERE group_id=?", (group_id,)).fetchone()
-
-
-def get_group_key(db: sqlite3.Connection, group_id: str) -> bytes | None:
-    row = db.execute("SELECT group_key FROM group_info WHERE group_id=?", (group_id,)).fetchone()
-    return bytes.fromhex(row["group_key"]) if row else None
-
-
-# ---------------------------------------------------------------------------
-# users
-# ---------------------------------------------------------------------------
-
-
-def save_user(
-    db: sqlite3.Connection,
-    *,
-    group_id: str,
-    public_key: str,
-    name: str,
-    timestamp: int,
-    lamport_clock: int,
-    signature: str,
-) -> bool:
-    ex = db.execute(
-        "SELECT lamport_clock,timestamp FROM users WHERE public_key=? AND group_id=?",
-        (public_key, group_id),
-    ).fetchone()
-    if ex and not _wins(lamport_clock, timestamp, ex["lamport_clock"], ex["timestamp"]):
-        return False
-    if ex:
-        db.execute(
-            "UPDATE users SET name=?,timestamp=?,lamport_clock=?,"
-            "signature=? WHERE public_key=? AND group_id=?",
-            (name, timestamp, lamport_clock, signature, public_key, group_id),
-        )
-    else:
-        db.execute(
-            "INSERT INTO users(public_key,name,timestamp,group_id,"
-            "lamport_clock,signature) VALUES(?,?,?,?,?,?)",
-            (public_key, name, timestamp, group_id, lamport_clock, signature),
-        )
-    db.commit()
-    return True
-
-
-def get_user(db: sqlite3.Connection, public_key: str, group_id: str = "") -> sqlite3.Row | None:
-    """group_id required for composite PK lookup."""
-    return db.execute(
-        "SELECT * FROM users WHERE public_key=? AND group_id=?", (public_key, group_id)
-    ).fetchone()
-
-
-def get_all_users(db: sqlite3.Connection, group_id: str) -> list[sqlite3.Row]:
-    return db.execute("SELECT * FROM users WHERE group_id=? ORDER BY name", (group_id,)).fetchall()
-
-
-# ---------------------------------------------------------------------------
-# expenses
-# ---------------------------------------------------------------------------
-
-
-def save_expense(
-    db: sqlite3.Connection,
-    *,
-    id: str,
-    group_id: str,
-    timestamp: int,
-    expense_date: int,
-    lamport_clock: int,
-    author_pubkey: str,
-    is_deleted: int = 0,
-    amount: int,
-    description: str | None = None,
-    category: str | None = None,
-    original_amount: int | None = None,
-    original_currency: str | None = None,
-    signature: str,
-) -> bool:
-    ex = db.execute(
-        "SELECT lamport_clock,timestamp,author_pubkey,group_id FROM expenses WHERE id=?", (id,)
-    ).fetchone()
-    if ex and (ex["author_pubkey"] != author_pubkey or ex["group_id"] != group_id):
-        logger.warning("Rejected expense %s: not written by its author", id[:8])
-        return False
-    if ex and not _wins(lamport_clock, timestamp, ex["lamport_clock"], ex["timestamp"]):
-        return False
-    # Splits belong to one version of the expense (same Lamport clock), so the
-    # previous version's are obsolete now. Newer ones that arrived early stay.
-    same_clock = bool(ex) and ex["lamport_clock"] == lamport_clock
-    db.execute(
-        "DELETE FROM split WHERE belongs_to=? AND (lamport_clock<? OR author_pubkey<>? OR ?)",
-        (id, lamport_clock, author_pubkey, same_clock),
-    )
-    if ex:
-        db.execute(
-            "UPDATE expenses SET timestamp=?,expense_date=?,lamport_clock=?,"
-            "author_pubkey=?,is_deleted=?,amount=?,description=?,category=?,"
-            "original_amount=?,original_currency=?,signature=? WHERE id=?",
-            (
-                timestamp,
-                expense_date,
-                lamport_clock,
-                author_pubkey,
-                is_deleted,
-                amount,
-                description,
-                category,
-                original_amount,
-                original_currency,
-                signature,
-                id,
-            ),
-        )
-    else:
-        db.execute(
-            "INSERT INTO expenses(id,group_id,timestamp,expense_date,"
-            "lamport_clock,author_pubkey,is_deleted,amount,description,"
-            "category,original_amount,original_currency,signature)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                id,
-                group_id,
-                timestamp,
-                expense_date,
-                lamport_clock,
-                author_pubkey,
-                is_deleted,
-                amount,
-                description,
-                category,
-                original_amount,
-                original_currency,
-                signature,
-            ),
-        )
-    db.commit()
-    return True
-
-
-def get_expenses(
-    db: sqlite3.Connection, group_id: str, include_deleted: bool = False
-) -> list[sqlite3.Row]:
-    q = (
-        "SELECT * FROM expenses WHERE group_id=?"
-        + ("" if include_deleted else " AND is_deleted=0")
-        + " ORDER BY expense_date DESC, timestamp DESC"
-    )
-    return db.execute(q, (group_id,)).fetchall()
-
-
-def get_expense(db: sqlite3.Connection, id: str) -> sqlite3.Row | None:
-    return db.execute("SELECT * FROM expenses WHERE id=?", (id,)).fetchone()
-
-
-# ---------------------------------------------------------------------------
-# split
-# ---------------------------------------------------------------------------
-
-
-def save_splits(db: sqlite3.Connection, expense_id: str, splits: list[dict]) -> None:
-    """Replace all splits for an expense atomically."""
-    db.execute("DELETE FROM split WHERE belongs_to=?", (expense_id,))
-    for s in splits:
-        db.execute(
-            "INSERT INTO split(id,belongs_to,timestamp,lamport_clock,"
-            "author_pubkey,payer_key,debtor_key,amount,signature)"
-            " VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                s["id"],
-                expense_id,
-                s["timestamp"],
-                s["lamport_clock"],
-                s["author_pubkey"],
-                s["payer_key"],
-                s["debtor_key"],
-                s["amount"],
-                s["signature"],
-            ),
-        )
-    db.commit()
-
-
-def save_split(db: sqlite3.Connection, s: dict) -> bool:
+class Store:
     """
-    Merges a single split received from a peer.
-
-    Rejects splits of an outdated expense version and splits not signed by the
-    expense's author. A split may arrive before its expense (version); it is
-    kept and re-checked by save_expense().
-    """
-    ex = db.execute(
-        "SELECT belongs_to,author_pubkey,lamport_clock FROM split WHERE id=?", (s["id"],)
-    ).fetchone()
-    if ex and (
-        ex["belongs_to"] != s["belongs_to"]
-        or ex["author_pubkey"] != s["author_pubkey"]
-        or ex["lamport_clock"] >= s["lamport_clock"]
-    ):
-        return False
-    exp = db.execute(
-        "SELECT author_pubkey,lamport_clock,is_deleted FROM expenses WHERE id=?",
-        (s["belongs_to"],),
-    ).fetchone()
-    if exp and (
-        exp["author_pubkey"] != s["author_pubkey"]
-        or s["lamport_clock"] < exp["lamport_clock"]
-        or (exp["is_deleted"] and s["lamport_clock"] == exp["lamport_clock"])
-    ):
-        return False
-    db.execute(
-        "INSERT OR REPLACE INTO split(id,belongs_to,timestamp,lamport_clock,"
-        "author_pubkey,payer_key,debtor_key,amount,signature)"
-        " VALUES(?,?,?,?,?,?,?,?,?)",
-        (
-            s["id"],
-            s["belongs_to"],
-            s["timestamp"],
-            s["lamport_clock"],
-            s["author_pubkey"],
-            s["payer_key"],
-            s["debtor_key"],
-            s["amount"],
-            s["signature"],
-        ),
-    )
-    db.commit()
-    return True
-
-
-def get_record_group(db: sqlite3.Connection, id: str) -> str | None:
-    """Group of the expense or settlement with this id, None if unknown."""
-    row = db.execute(
-        "SELECT group_id FROM expenses WHERE id=? UNION ALL"
-        " SELECT group_id FROM settlements WHERE id=?",
-        (id, id),
-    ).fetchone()
-    return row["group_id"] if row else None
-
-
-def get_splits(db: sqlite3.Connection, expense_id: str) -> list[sqlite3.Row]:
-    return db.execute("SELECT * FROM split WHERE belongs_to=?", (expense_id,)).fetchall()
-
-
-# ---------------------------------------------------------------------------
-# settlements
-# ---------------------------------------------------------------------------
-
-
-def save_settlement(
-    db: sqlite3.Connection,
-    *,
-    id: str,
-    group_id: str,
-    timestamp: int,
-    lamport_clock: int,
-    author_pubkey: str,
-    is_deleted: int = 0,
-    from_key: str,
-    to_key: str,
-    amount: int,
-    settlement_date: int = 0,
-    original_amount: int | None = None,
-    original_currency: str | None = None,
-    note: str | None = None,
-    signature: str,
-) -> bool:
-    ex = db.execute(
-        "SELECT lamport_clock,timestamp,author_pubkey,group_id FROM settlements WHERE id=?", (id,)
-    ).fetchone()
-    if ex and (ex["author_pubkey"] != author_pubkey or ex["group_id"] != group_id):
-        logger.warning("Rejected settlement %s: not written by its author", id[:8])
-        return False
-    if ex and not _wins(lamport_clock, timestamp, ex["lamport_clock"], ex["timestamp"]):
-        return False
-    if ex:
-        db.execute(
-            "UPDATE settlements SET timestamp=?,lamport_clock=?,"
-            "author_pubkey=?,is_deleted=?,from_key=?,to_key=?,"
-            "amount=?,settlement_date=?,original_amount=?,original_currency=?,"
-            "note=?,signature=? WHERE id=?",
-            (
-                timestamp,
-                lamport_clock,
-                author_pubkey,
-                is_deleted,
-                from_key,
-                to_key,
-                amount,
-                settlement_date,
-                original_amount,
-                original_currency,
-                note,
-                signature,
-                id,
-            ),
-        )
-    else:
-        db.execute(
-            "INSERT INTO settlements(id,group_id,timestamp,lamport_clock,"
-            "author_pubkey,is_deleted,from_key,to_key,amount,settlement_date,"
-            "original_amount,original_currency,note,signature)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                id,
-                group_id,
-                timestamp,
-                lamport_clock,
-                author_pubkey,
-                is_deleted,
-                from_key,
-                to_key,
-                amount,
-                settlement_date,
-                original_amount,
-                original_currency,
-                note,
-                signature,
-            ),
-        )
-    db.commit()
-    return True
-
-
-def get_settlements(
-    db: sqlite3.Connection, group_id: str, include_deleted: bool = False
-) -> list[sqlite3.Row]:
-    q = (
-        "SELECT * FROM settlements WHERE group_id=?"
-        + ("" if include_deleted else " AND is_deleted=0")
-        + " ORDER BY timestamp DESC"
-    )
-    return db.execute(q, (group_id,)).fetchall()
-
-
-# ---------------------------------------------------------------------------
-# comments
-# ---------------------------------------------------------------------------
-
-
-def save_comment_user(
-    db: sqlite3.Connection,
-    *,
-    id: str,
-    belongs_to: str,
-    timestamp: int,
-    lamport_clock: int,
-    author_pubkey: str,
-    is_deleted: int = 0,
-    comment: str,
-    signature: str,
-) -> bool:
-    ex = db.execute(
-        "SELECT lamport_clock,timestamp,author_pubkey FROM comments_user WHERE id=?", (id,)
-    ).fetchone()
-    if ex and ex["author_pubkey"] != author_pubkey:
-        return False
-    if ex and not _wins(lamport_clock, timestamp, ex["lamport_clock"], ex["timestamp"]):
-        return False
-    if ex:
-        db.execute(
-            "UPDATE comments_user SET timestamp=?,lamport_clock=?,"
-            "author_pubkey=?,is_deleted=?,comment=?,signature=? WHERE id=?",
-            (timestamp, lamport_clock, author_pubkey, is_deleted, comment, signature, id),
-        )
-    else:
-        db.execute(
-            "INSERT INTO comments_user(id,belongs_to,timestamp,lamport_clock,"
-            "author_pubkey,is_deleted,comment,signature) VALUES(?,?,?,?,?,?,?,?)",
-            (
-                id,
-                belongs_to,
-                timestamp,
-                lamport_clock,
-                author_pubkey,
-                is_deleted,
-                comment,
-                signature,
-            ),
-        )
-    db.commit()
-    return True
-
-
-def save_comment_system(
-    db: sqlite3.Connection, *, id: str, belongs_to: str, timestamp: int, comment: str
-) -> None:
-    """Local-only. No signature, no sync."""
-    db.execute(
-        "INSERT OR IGNORE INTO comments_system(id,belongs_to,timestamp,comment) VALUES(?,?,?,?)",
-        (id, belongs_to, timestamp, comment),
-    )
-    db.commit()
-
-
-def get_comments(db: sqlite3.Connection, belongs_to: str) -> list[sqlite3.Row]:
-    """User + system comments merged and sorted by timestamp."""
-    user = db.execute(
-        "SELECT id,belongs_to,timestamp,author_pubkey,comment,'user' as kind"
-        " FROM comments_user WHERE belongs_to=? AND is_deleted=0",
-        (belongs_to,),
-    ).fetchall()
-    sys_ = db.execute(
-        "SELECT id,belongs_to,timestamp,'' as author_pubkey,comment,'system' as kind"
-        " FROM comments_system WHERE belongs_to=? AND is_deleted=0",
-        (belongs_to,),
-    ).fetchall()
-    result = list(user) + list(sys_)
-    result.sort(key=lambda r: r["timestamp"])
-    return result
-
-
-# ---------------------------------------------------------------------------
-# attachments
-# ---------------------------------------------------------------------------
-
-
-def save_attachment(
-    db: sqlite3.Connection,
-    *,
-    id: str,
-    belongs_to: str,
-    timestamp: int,
-    lamport_clock: int,
-    author_pubkey: str,
-    sha256: str,
-    filename: str,
-    mime: str | None = None,
-    size: int | None = None,
-    is_deleted: int = 0,
-    signature: str,
-) -> bool:
-    ex = db.execute(
-        "SELECT lamport_clock,timestamp,author_pubkey,belongs_to FROM attachments WHERE id=?", (id,)
-    ).fetchone()
-    if ex and (ex["author_pubkey"] != author_pubkey or ex["belongs_to"] != belongs_to):
-        return False
-    if ex and not _wins(lamport_clock, timestamp, ex["lamport_clock"], ex["timestamp"]):
-        return False
-    if ex:
-        db.execute(
-            "UPDATE attachments SET timestamp=?,lamport_clock=?,"
-            "sha256=?,filename=?,mime=?,size=?,is_deleted=?,"
-            "signature=? WHERE id=?",
-            (timestamp, lamport_clock, sha256, filename, mime, size, is_deleted, signature, id),
-        )
-    else:
-        db.execute(
-            "INSERT INTO attachments(id,belongs_to,timestamp,lamport_clock,"
-            "author_pubkey,sha256,filename,mime,size,is_stored,is_deleted,signature)"
-            " VALUES(?,?,?,?,?,?,?,?,?,0,?,?)",
-            (
-                id,
-                belongs_to,
-                timestamp,
-                lamport_clock,
-                author_pubkey,
-                sha256,
-                filename,
-                mime,
-                size,
-                is_deleted,
-                signature,
-            ),
-        )
-    db.commit()
-    return True
-
-
-def mark_attachment_stored(db: sqlite3.Connection, sha256: str) -> None:
-    """Mark file as present on disk. Local state only — never synced."""
-    db.execute("UPDATE attachments SET is_stored=1 WHERE sha256=?", (sha256,))
-    db.commit()
-
-
-def mark_attachment_deleted(db: sqlite3.Connection, sha256: str) -> None:
-    """Mark file as present on disk. Local state only — never synced."""
-    db.execute("UPDATE attachments SET is_stored=2 WHERE sha256=?", (sha256,))
-    db.commit()
-
-
-def get_attachments(db: sqlite3.Connection, expense_id: str) -> list[sqlite3.Row]:
-    """Active attachments of an expense, newest first."""
-    return db.execute(
-        "SELECT * FROM attachments WHERE belongs_to=? AND is_deleted=0"
-        " ORDER BY lamport_clock DESC, timestamp DESC, id",
-        (expense_id,),
-    ).fetchall()
-
-
-def attachment_in_group(db: sqlite3.Connection, sha256: str, group_id: str) -> bool:
-    """True if an active expense of this group has an active attachment with this
-    hash, i.e. whether the file may be served to the group's members."""
-    row = db.execute(
-        "SELECT 1 FROM attachments a JOIN expenses e ON e.id=a.belongs_to"
-        " WHERE a.sha256=? AND a.is_deleted=0 AND e.is_deleted=0 AND e.group_id=?",
-        (sha256, group_id),
-    ).fetchone()
-    return row is not None
-
-
-def save_attachment_file(data: bytes, sha256: str) -> None:
-    """Writes the raw attachment bytes to STORAGE_DIR, content-addressed by
-    sha256. Separate from save_attachment() above, which only persists the
-    DB metadata row."""
-    (Path(STORAGE_DIR) / sha256).write_bytes(data)
-
-
-def attachment_exists(sha256: str) -> bool:
-    if not STORAGE_DIR:
-        return False
-    return (Path(STORAGE_DIR) / sha256).exists()
-
-
-def attachment_path(sha256: str) -> str | None:
-    path = Path(STORAGE_DIR) / sha256
-    return str(path) if path.exists() else None
-
-
-# ---------------------------------------------------------------------------
-# exchange_rates
-# ---------------------------------------------------------------------------
-
-
-def save_rate(db: sqlite3.Connection, base: str, target: str, rate: float) -> None:
-    db.execute(
-        "INSERT OR REPLACE INTO exchange_rates(base,target,rate,fetched_at) VALUES(?,?,?,?)",
-        (base, target, rate, int(time.time())),
-    )
-    db.commit()
-
-
-def get_rate(db: sqlite3.Connection, base: str, target: str) -> float | None:
-    row = db.execute(
-        "SELECT rate FROM exchange_rates WHERE base=? AND target=?", (base, target)
-    ).fetchone()
-    return row["rate"] if row else None
-
-
-# ---------------------------------------------------------------------------
-# Delta sync — used by network.py history protocol
-# ---------------------------------------------------------------------------
-
-
-def get_max_lamport_clock(db: sqlite3.Connection, group_id: str | None = None) -> int:
-    """
-    Highest lamport_clock known across all CRDT tables (scoped to group_id if given).
-
-    Used to seed the local Lamport counter after a restart so new writes always
-    outrank whatever is already stored — see gui.py:_restore_lamport_clock.
-    """
-    w = " WHERE group_id=?" if group_id else ""
-    args = (group_id,) if group_id else ()
-    tables_with_group = ("expenses", "settlements", "users")
-    tables_without_group = ("split", "comments_user", "attachments")
-    values = [
-        db.execute(f"SELECT COALESCE(MAX(lamport_clock),0) FROM {t}{w}", args).fetchone()[0]
-        for t in tables_with_group
-    ] + [
-        db.execute(f"SELECT COALESCE(MAX(lamport_clock),0) FROM {t}").fetchone()[0]
-        for t in tables_without_group
-    ]
-    return max(values, default=0)
-
-
-# Splits, comments and attachments have no group_id of their own; they belong to
-# a group through their parent. Without this filter, records of every other group
-# on this device would be sent to the current group's members.
-_CHILD_OF_EXPENSE = " WHERE belongs_to IN (SELECT id FROM expenses WHERE group_id=?)"
-_CHILD_OF_ANY = (
-    " WHERE belongs_to IN (SELECT id FROM expenses WHERE group_id=?"
-    " UNION SELECT id FROM settlements WHERE group_id=?)"
-)
-
-
-def get_lamport_map(db: sqlite3.Connection, group_id: str | None = None) -> dict:
-    """
-    Returns {expenses:{id:lamport}, settlements:{id:lamport},
-             comments:{id:lamport}, splits:{id:lamport},
-             users:{pubkey:lamport}, attachments:{id:lamport}}
-    Sent to peers so they can compute what we are missing.
+    All functions on records need a group id, so data of one group can't end up
+    in another one.
     """
 
-    def _m(rows) -> dict:
-        return {r[0]: r[1] for r in rows}
+    def __init__(self, path: str | Path = ":memory:") -> None:
+        self.lock = threading.RLock()
+        self.max_records = MAX_RECORDS
+        self._lock_file = None
+        if str(path) != ":memory:":
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size:
+                # Look first without the right to change anything
+                probe = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
+                with contextlib.closing(probe):
+                    try:
+                        _check_version(probe)
+                    except sqlite3.DatabaseError as e:
+                        raise ForeignDatabaseError(f"Cannot read {path}: {e}") from e
+            self._lock_file = _lock(path)
+            _make_private(path)
+        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA busy_timeout = 5000")
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA secure_delete = ON")
+        self._db.execute("PRAGMA foreign_keys = ON")
+        self._profile: tuple[bytes, str] | None = None
+        self._groups: dict[bytes, _Group] = {}
+        self._dropped_files: set[bytes] = set()  # hashes that some record no longer names
+        with self._transaction():
+            if _check_version(self._db) == 0:
+                for statement in _SCHEMA.split(";"):
+                    self._db.execute(statement)
+                self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self._load()
 
-    w = " WHERE group_id=?" if group_id else ""
-    args = (group_id,) if group_id else ()
-    w_child = _CHILD_OF_EXPENSE if group_id else ""
-    w_any = _CHILD_OF_ANY if group_id else ""
-    return {
-        "expenses": _m(db.execute(f"SELECT id,lamport_clock FROM expenses{w}", args).fetchall()),
-        "settlements": _m(
-            db.execute(f"SELECT id,lamport_clock FROM settlements{w}", args).fetchall()
-        ),
-        # Users: composite key encoded as "public_key:group_id"
-        "users": {
-            f"{r[0]}:{r[1]}": r[2]
-            for r in db.execute(
-                "SELECT public_key,group_id,lamport_clock FROM users"
-                + (" WHERE group_id=?" if group_id else ""),
-                (group_id,) if group_id else (),
+    def close(self) -> None:
+        with self.lock:
+            self._db.close()
+            if self._lock_file:
+                self._lock_file.close()
+
+    @contextlib.contextmanager
+    def _transaction(self) -> Iterator[None]:
+        with self.lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
+    # ------------------------------------------------------------------
+    # Loading
+    # ------------------------------------------------------------------
+
+    def _load(self) -> None:
+        row = self._db.execute("SELECT public_key, name FROM profile").fetchone()
+        self._profile = tuple(row) if row else None
+        for row in self._db.execute(
+            "SELECT group_id, secret, currency, name, created_at FROM groups"
+        ).fetchall():
+            group = self._load_group(*row)
+            if group:
+                self._groups[group.info.id] = group
+            else:
+                logger.error("A stored group is damaged; join it again to repair it")
+
+    def _load_group(
+        self, group_id: bytes, secret: bytes, currency: str, name: str, created_at: int
+    ) -> _Group | None:
+        try:
+            info = GroupInfo(GroupKeys(secret, currency), name, created_at)
+        except ValueError:
+            return None
+        if info.id != group_id:
+            return None
+        state = GroupState()
+        rows = self._db.execute(
+            "SELECT author, id, kind, rev, deleted, row_hash, payload, sig"
+            " FROM records WHERE group_id = ?",
+            (group_id,),
+        )
+        for author, id_, kind, rev, deleted, row_hash, payload, sig in rows:
+            # The signature was checked on receipt. The row hash shows whether
+            # it is still the same.
+            record = None
+            if _row_hash(author, id_, sig, payload) == row_hash:
+                with contextlib.suppress(ValidationError):
+                    record = check_signed(author, sig, payload, group_id, currency)
+            if record and (record.id, record.kind, record.rev, int(record.deleted)) == (
+                id_,
+                kind,
+                rev,
+                deleted,
+            ):
+                state.insert(record)
+            else:
+                logger.warning("A stored record is damaged")
+                key_ok = len(author) == 32 and len(id_) == 16
+                state.insert_damaged((author, id_) if key_ok else None, rev)
+        members = {
+            key: (member, joined)
+            for key, member, joined in self._db.execute(
+                "SELECT public_key, name, joined_at FROM group_members WHERE group_id = ?",
+                (group_id,),
+            )
+        }
+        if members != state.members():
+            self._db.execute("DELETE FROM group_members WHERE group_id = ?", (group_id,))
+            for record in state.records():
+                self._write_member(record)
+        return _Group(info, state)
+
+    # ------------------------------------------------------------------
+    # Merging
+    # ------------------------------------------------------------------
+
+    def _group(self, group_id: bytes) -> _Group:
+        try:
+            return self._groups[group_id]
+        except KeyError:
+            raise StoreError("Unknown group.") from None
+
+    def _merge(
+        self, group: _Group, staged: dict[RecordKey, Record], record: Record, added: int = 0
+    ) -> Outcome:
+        """
+        Writes the record if it wins. The larger pair of revision and payload
+        hash wins; clocks, order of arrival and the sender do not matter.
+        `staged` and `added` are changes and new rows of this transaction.
+        """
+        current = staged.get(record.key) or group.state.get(record.key)
+        if current:
+            if record.version == current.version:
+                return Outcome.KNOWN
+            if record.rev == current.rev:
+                logger.warning(
+                    "Two versions with the same revision; is the same identity used twice?"
+                )
+            if record.version < current.version:
+                return Outcome.STALE
+            own = self._profile and self._profile[0] == record.author
+            displaced = own and not record.same_content(current)
+            outcome = Outcome.REPLACED_OWN if displaced else Outcome.REPLACED
+        elif record.key in group.state.damaged:
+            outcome = Outcome.REPLACED  # any valid version is better
+        else:
+            if group.state.rows + added >= self.max_records:
+                return Outcome.GROUP_FULL
+            outcome = Outcome.NEW
+        self._write(record)
+        staged[record.key] = record
+        if current and isinstance(current.content, Expense):
+            self._dropped_files |= {a.hash for a in current.content.attachments}
+        return outcome
+
+    def _write(self, record: Record) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO records (group_id, author, id, kind, rev, deleted,"
+            " row_hash, payload, sig, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                record.group,
+                record.author,
+                record.id,
+                record.kind,
+                record.rev,
+                int(record.deleted),
+                _row_hash(record.author, record.id, record.sig, record.payload),
+                record.payload,
+                record.sig,
+                now_ms(),
+            ),
+        )
+        self._write_member(record)
+
+    def _write_member(self, record: Record) -> None:
+        if isinstance(record.content, Member):
+            self._db.execute(
+                "INSERT OR REPLACE INTO group_members (group_id, public_key, name, joined_at)"
+                " VALUES (?, ?, ?, ?)",
+                (record.group, record.author, record.content.name, record.created_at),
+            )
+
+    def receive(
+        self, group_id: bytes, envelopes: Iterable[bytes]
+    ) -> list[tuple[Outcome, Record | ValidationError]]:
+        """Checks and merges encoded envelopes; one result per envelope."""
+        info = self.info(group_id)
+        # Checking signatures takes longest and needs no lock
+        checked: list[Record | ValidationError] = []
+        for envelope in envelopes:
+            try:
+                checked.append(validate(envelope, info.id, info.currency))
+            except ValidationError as e:
+                checked.append(e)
+        staged: dict[RecordKey, Record] = {}
+        results = []
+        added = 0
+        with self._transaction():
+            group = self._group(group_id)
+            for item in checked:
+                outcome = Outcome.REJECTED
+                if isinstance(item, Record):
+                    outcome = self._merge(group, staged, item, added)
+                    added += outcome is Outcome.NEW
+                results.append((outcome, item))
+        with self.lock:
+            for record in staged.values():
+                group.state.insert(record)
+        return results
+
+    def wants(self, group_id: bytes, key: RecordKey, rev: int, hash8: bytes) -> bool:
+        """
+        Whether this version should be requested from another device. In a full
+        group only changes to known records are.
+        """
+        with self.lock:
+            state = self._group(group_id).state
+            if record := state.get(key):
+                return (rev, hash8) > (record.rev, record.payload_hash[:8])
+            return key in state.damaged or state.rows < self.max_records
+
+    # ------------------------------------------------------------------
+    # Own records
+    # ------------------------------------------------------------------
+
+    def _write_own(
+        self,
+        group: _Group,
+        key: SigningKey,
+        id_: bytes,
+        old: Record | None,
+        content: Content | None,
+        rev: int = 1,
+    ) -> Record:
+        """Signs and stores; must run inside a transaction. The caller inserts
+        the result into the state."""
+        if not self.can_sign(key):
+            raise StoreError("The signing key does not belong to this profile.")
+        now = now_ms()
+        if old and old.rev >= MAX_REV:
+            raise StoreError("This entry can't be changed any more.")
+        record = sign_record(
+            key,
+            group.info.id,
+            group.info.currency,
+            id=id_,
+            rev=old.rev + 1 if old else rev,
+            created_at=old.created_at if old else now,
+            updated_at=now,
+            content=content,
+            kind=old.kind if old else 0,
+        )
+        if self._merge(group, {}, record) is Outcome.GROUP_FULL:
+            raise StoreError(f"The group is full: it can hold {self.max_records} entries.")
+        return record
+
+    def create(
+        self,
+        group_id: bytes,
+        key: SigningKey,
+        content: Expense | Settlement,
+        record_id: bytes | None = None,
+    ) -> Record:
+        """
+        The id can be chosen beforehand, because it decides who pays spare
+        cents of a split.
+        """
+        id_ = record_id or secrets.token_bytes(16)
+        with self._transaction():
+            group = self._group(group_id)
+            if group.state.get((public_key(key), id_)):
+                raise StoreError("There already is an entry with this id.")
+            record = self._write_own(group, key, id_, None, content)
+        return self._inserted(group, record)
+
+    def add_comment(self, group_id: bytes, key: SigningKey, target: RecordKey, text: str) -> Record:
+        with self._transaction():
+            group = self._group(group_id)
+            comment = Comment(*target, text, group.state.next_comment_order(target))
+            record = self._write_own(group, key, secrets.token_bytes(16), None, comment)
+        return self._inserted(group, record)
+
+    def _change(
+        self,
+        group_id: bytes,
+        key: SigningKey,
+        record_key: RecordKey,
+        new_content: Callable[[Record], Content | None],
+    ) -> Record:
+        with self._transaction():
+            group = self._group(group_id)
+            if record_key[0] != public_key(key):
+                raise StoreError("Only the person who created an entry can change it.")
+            old = group.state.get(record_key)
+            if old is None or old.deleted:
+                raise StoreError("This entry has been deleted.")
+            content = new_content(old)
+            if content is not None and KINDS[type(content)] != old.kind:
+                raise StoreError("An entry can't change its kind.")
+            record = self._write_own(group, key, old.id, old, content)
+        return self._inserted(group, record)
+
+    def change(
+        self,
+        group_id: bytes,
+        key: SigningKey,
+        record_key: RecordKey,
+        content: Expense | Settlement,
+    ) -> Record:
+        return self._change(group_id, key, record_key, lambda old: content)
+
+    def change_comment(
+        self, group_id: bytes, key: SigningKey, record_key: RecordKey, text: str
+    ) -> Record:
+        def changed(old: Record) -> Content:
+            if old.kind != COMMENT:
+                raise StoreError("This is not a comment.")
+            assert isinstance(old.content, Comment)
+            return replace(old.content, text=text)
+
+        return self._change(group_id, key, record_key, changed)
+
+    def delete(self, group_id: bytes, key: SigningKey, record_key: RecordKey) -> Record:
+        """The entry stays as an empty, deleted one, so that others learn of it."""
+        return self._change(group_id, key, record_key, lambda old: None)
+
+    def _inserted(self, group: _Group, record: Record) -> Record:
+        with self.lock:
+            group.state.insert(record)
+        return record
+
+    def _own_member_record(self, group: _Group, key: SigningKey, name: str) -> Record:
+        record_key = (public_key(key), MEMBER_ID)
+        old = group.state.get(record_key)
+        # A damaged record still hints at the revision others may know
+        rev = min(max(group.state.damaged.get(record_key, 0), 0) + 1, MAX_REV)
+        return self._write_own(group, key, MEMBER_ID, old, Member(name), rev)
+
+    def rename_member(self, group_id: bytes, key: SigningKey, name: str) -> Record:
+        """Changes the own name in this group only."""
+        with self._transaction():
+            group = self._group(group_id)
+            record = self._own_member_record(group, key, name)
+        return self._inserted(group, record)
+
+    # ------------------------------------------------------------------
+    # Profile
+    # ------------------------------------------------------------------
+
+    @property
+    def profile(self) -> tuple[bytes, str] | None:
+        """Public key and name of the person using this device."""
+        return self._profile
+
+    def can_sign(self, key: SigningKey) -> bool:
+        return self._profile is not None and self._profile[0] == public_key(key)
+
+    def set_profile(self, key: SigningKey, name: str) -> None:
+        """
+        The name is used for groups joined later; existing ones keep theirs
+        until rename_member() is called.
+        """
+        name = clean(name)
+        if not is_line(name, MAX_NAME):
+            raise StoreError(f"The name must have 1 to {MAX_NAME} characters.")
+        with self._transaction():
+            self._db.execute(
+                "INSERT OR REPLACE INTO profile (id, public_key, name) VALUES (0, ?, ?)",
+                (public_key(key), name),
+            )
+        self._profile = (public_key(key), name)
+
+    # ------------------------------------------------------------------
+    # Groups
+    # ------------------------------------------------------------------
+
+    def groups(self) -> list[GroupInfo]:
+        """Sorted by name. The only function on groups without a group id."""
+        with self.lock:
+            infos = [g.info for g in self._groups.values()]
+        return sorted(infos, key=lambda i: (i.name.lower(), i.id))
+
+    def has_group(self, group_id: bytes) -> bool:
+        return group_id in self._groups
+
+    def info(self, group_id: bytes) -> GroupInfo:
+        with self.lock:
+            return self._group(group_id).info
+
+    def state(self, group_id: bytes) -> GroupState:
+        """Hold `lock` while reading it if other threads may write."""
+        return self._group(group_id).state
+
+    def create_group(self, key: SigningKey, name: str, currency: str) -> bytes:
+        return self.join(key, Invite.new(generate_group_secret(), currency, name))
+
+    def join(self, key: SigningKey, invite: Invite) -> bytes:
+        """
+        Adds the group and the own member record in one transaction. A known
+        group is left as it is. Returns the group id.
+        """
+        if invite.currency not in DECIMALS:
+            raise StoreError(
+                f"This version does not know the currency {invite.currency}. Please update the app."
+            )
+        group_id = invite.keys.id
+        if self.has_group(group_id):
+            return group_id
+        if self._profile is None:
+            raise StoreError("Please enter your name first.")
+        with self._transaction():
+            now = now_ms()
+            # A conflict means that the row is damaged: repair it
+            self._db.execute(
+                "INSERT INTO groups (group_id, secret, currency, name, created_at)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE"
+                " SET secret = excluded.secret, currency = excluded.currency",
+                (group_id, invite.secret, invite.currency, invite.name, now),
+            )
+            group = self._load_group(group_id, invite.secret, invite.currency, invite.name, now)
+            assert group is not None
+            if not group.state.get((public_key(key), MEMBER_ID)):
+                group.state.insert(self._own_member_record(group, key, self._profile[1]))
+        with self.lock:
+            self._groups[group_id] = group
+        return group_id
+
+    def _unused(self, hashes: set[bytes]) -> set[bytes]:
+        for group in self._groups.values() if hashes else ():
+            hashes = hashes - group.state.attachments().keys()
+        return hashes
+
+    def take_unused_files(self) -> set[bytes]:
+        """Files that were removed from their expense and no group needs any more."""
+        with self.lock:
+            dropped, self._dropped_files = self._dropped_files, set()
+            return self._unused(dropped)
+
+    def rename_group(self, group_id: bytes, name: str) -> None:
+        """Only local, other members do not see this name."""
+        info = self.info(group_id)
+        name = Invite.new(info.keys.secret, info.currency, name).name  # same rules
+        with self._transaction():
+            self._db.execute("UPDATE groups SET name = ? WHERE group_id = ?", (name, group_id))
+        with self.lock:
+            self._group(group_id).info = replace(info, name=name)
+
+    def delete_group(self, group_id: bytes) -> set[bytes]:
+        """
+        Forgets the group on this device; others do not notice. Returns the
+        hashes of files that no group needs any more.
+        """
+        with self._transaction():
+            unused = set(self._group(group_id).state.attachments())
+            self._db.execute("DELETE FROM groups WHERE group_id = ?", (group_id,))
+        with self.lock:
+            del self._groups[group_id]
+            unused = self._unused(unused)
+            # secure_delete has zeroed the pages; the log still has old ones
+            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return unused
+
+    # ------------------------------------------------------------------
+    # Settings and exchange rates
+    # ------------------------------------------------------------------
+
+    def setting(self, key: str) -> str | None:
+        with self.lock:
+            row = self._db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._transaction():
+            self._db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+
+    def rates(self, base: str) -> tuple[dict[str, str], int | None]:
+        """Units per one unit of `base`, and when they were fetched (seconds)."""
+        with self.lock:
+            rows = self._db.execute(
+                "SELECT quote, rate, fetched_at FROM rates WHERE base = ?", (base,)
             ).fetchall()
-        },
-        "comments": _m(
-            db.execute(f"SELECT id,lamport_clock FROM comments_user{w_any}", args * 2).fetchall()
-        ),
-        "splits": _m(db.execute(f"SELECT id,lamport_clock FROM split{w_child}", args).fetchall()),
-        "attachments": _m(
-            db.execute(f"SELECT id,lamport_clock FROM attachments{w_child}", args).fetchall()
-        ),
-    }
+        return {q: r for q, r, _ in rows}, min((f for *_, f in rows), default=None)
 
-
-def get_records_unknown_to(db: sqlite3.Connection, known: dict, group_id: str) -> dict:
-    """Records the remote peer doesn't have or has older versions of."""
-
-    def _new(rows, table_known: dict, key: str = "id") -> list:
-        return [
-            r for r in rows if r[key] not in table_known or table_known[r[key]] < r["lamport_clock"]
-        ]
-
-    w = " WHERE group_id=?" if group_id else ""
-    args = (group_id,) if group_id else ()
-    w_child = _CHILD_OF_EXPENSE if group_id else ""
-    w_any = _CHILD_OF_ANY if group_id else ""
-    return {
-        "expenses": _new(
-            db.execute(f"SELECT * FROM expenses{w}", args).fetchall(), known.get("expenses", {})
-        ),
-        "settlements": _new(
-            db.execute(f"SELECT * FROM settlements{w}", args).fetchall(),
-            known.get("settlements", {}),
-        ),
-        # Users: match against composite "public_key:group_id" key
-        "users": [
-            r
-            for r in db.execute(
-                "SELECT * FROM users" + (" WHERE group_id=?" if group_id else ""),
-                (group_id,) if group_id else (),
-            ).fetchall()
-            if f"{r['public_key']}:{r['group_id']}" not in known.get("users", {})
-            or known["users"][f"{r['public_key']}:{r['group_id']}"] < r["lamport_clock"]
-        ],
-        "comments": _new(
-            db.execute(f"SELECT * FROM comments_user{w_any}", args * 2).fetchall(),
-            known.get("comments", {}),
-        ),
-        "splits": _new(
-            db.execute(f"SELECT * FROM split{w_child}", args).fetchall(), known.get("splits", {})
-        ),
-        "attachments": _new(
-            db.execute(f"SELECT * FROM attachments{w_child}", args).fetchall(),
-            known.get("attachments", {}),
-        ),
-    }
-
-
-# ---------------------------------------------------------------------------
-# CRDT merge
-# ---------------------------------------------------------------------------
-
-
-def _wins(new_lc: int, new_ts: int, old_lc: int, old_ts: int) -> bool:
-    """
-    Lamport clock first (higher = newer), wall-clock timestamp as tiebreak.
-    No author tiebreak needed: only a record's own author may overwrite it.
-    """
-    if new_lc != old_lc:
-        return new_lc > old_lc
-    return new_ts > old_ts
+    def save_rates(self, base: str, rates: dict[str, str], fetched_at: int) -> None:
+        with self._transaction():
+            self._db.execute("DELETE FROM rates WHERE base = ?", (base,))
+            self._db.executemany(
+                "INSERT INTO rates VALUES (?, ?, ?, ?)",
+                [(base, quote, rate, fetched_at) for quote, rate in rates.items()],
+            )
