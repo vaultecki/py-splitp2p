@@ -6,20 +6,22 @@ Peer discovery — finds the other members of a group.
 
 LanDiscovery       mDNS on the local network. Always on.
 InternetDiscovery  public IPFS DHT. Opt-in: it publishes this device's IP
-                   address (under a key only group members can compute) and
-                   asks the router to open a port via UPnP.
+                   address (under a key only group members can compute),
+                   asks the router to open a port via UPnP, and looks for
+                   relays among the DHT nodes (see relay.py).
 
-Two parts of py-libp2p 0.6 are deliberately not used:
-  - Its mDNS service can't be found by rust-libp2p and announces only the
-    address of the default route, which is the wrong one while a VPN is active.
-  - Its DHT lookup compares the unhashed key with hashed peer ids, so it ends
-    up at the wrong nodes of the public DHT. Only its message exchange is used.
+Two parts of py-libp2p 0.8 are deliberately not used:
+  - Its mDNS service announces only the address of the default route, which is
+    the wrong one while a VPN is active.
+  - Its DHT service, which runs all the time. We only need a lookup now and then,
+    so just its message exchange is used.
 """
 
 from __future__ import annotations
 
 import hashlib
 import ipaddress
+import itertools
 import logging
 import secrets
 import socket
@@ -30,10 +32,14 @@ from typing import TYPE_CHECKING, Any, cast
 import multiaddr
 import trio
 
+from relay import usable_circuits
+
 if TYPE_CHECKING:
     from libp2p.abc import IHost
     from libp2p.peer.id import ID
     from libp2p.peer.peerinfo import PeerInfo
+
+    from relay import Relays
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +52,15 @@ IPFS_BOOTSTRAP = [
 
 DHT_CLOSEST = 20  # Kademlia's k: how many nodes store a record
 DHT_PARALLEL = 8
-DHT_QUERY_TIMEOUT = 8
+DHT_QUERY_TIMEOUT = 6
+DHT_PARALLEL_KEYS = 3
 DHT_LOOKUP_TIMEOUT = 90
 DHT_ANNOUNCE_TIMEOUT = 3  # the nodes never answer, so this only has to cover sending
-RETRY_ALONE = 120  # seconds between lookups while no group member is connected
+# Seconds between lookups while no group member is connected. The first ones follow
+# quickly, since two devices started together miss each other in the first round.
+RETRY_ALONE = (20, 40, 60, 120)
 RETRY_CONNECTED = 15 * 60
+MAX_MEMBER_ADDRESSES = 6  # of each kind; anyone may leave something in the DHT
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +95,9 @@ def public_addresses(port: int) -> list[multiaddr.Multiaddr]:
     ]
 
 
-def dialable(addrs: Iterable[multiaddr.Multiaddr]) -> list[multiaddr.Multiaddr]:
+def dialable(
+    addrs: Iterable[multiaddr.Multiaddr], *, public_only: bool = True
+) -> list[multiaddr.Multiaddr]:
     """
     Keeps plain TCP on public IPs: the only transport we speak, and never a
     local address that a stranger in the DHT wants us to connect to.
@@ -99,7 +111,7 @@ def dialable(addrs: Iterable[multiaddr.Multiaddr]) -> list[multiaddr.Multiaddr]:
         if names[:2] not in (["ip4", "tcp"], ["ip6", "tcp"]) or names[2:] not in ([], ["p2p"]):
             continue
         ip = addr.value_for_protocol(names[0])
-        if ipaddress.ip_address(str(ip)).is_global:
+        if ipaddress.ip_address(str(ip)).is_global or not public_only:
             port = addr.value_for_protocol("tcp")
             result.append(multiaddr.Multiaddr(f"/{names[0]}/{ip}/tcp/{port}"))
     return result
@@ -347,6 +359,7 @@ class InternetDiscovery:
         self,
         host: IHost,
         port: int,
+        relays: Relays,
         keys: Callable[[], list[tuple[bytes, bool]]],
         on_peer: Callable[[PeerInfo], None],
         is_alone: Callable[[], bool],
@@ -357,6 +370,8 @@ class InternetDiscovery:
 
         self._host = host
         self._port = port
+        self._relays = relays
+        self._own_addresses: list[multiaddr.Multiaddr] = []
         self._keys = keys
         self._on_peer = on_peer
         self._is_alone = is_alone
@@ -371,15 +386,15 @@ class InternetDiscovery:
         upnp = None
         try:
             upnp = await self._open_router_port()
-            while True:
+            for pause in itertools.chain(RETRY_ALONE, itertools.repeat(RETRY_ALONE[-1])):
                 try:
                     await self.meet()
                 except Exception as e:
                     logger.warning("Internet discovery failed: %s", e)
                 # Look again soon while alone, otherwise just stay findable
-                for _ in range(RETRY_CONNECTED // RETRY_ALONE):
-                    await trio.sleep(RETRY_ALONE)
-                    if self._is_alone():
+                for _ in range(RETRY_CONNECTED // pause):
+                    await trio.sleep(pause)
+                    if self._is_alone() or self._relays.changed:
                         break
         finally:
             if upnp:
@@ -401,14 +416,11 @@ class InternetDiscovery:
                     addrs.append(multiaddr.Multiaddr(f"/ip{ip.version}/{ip}/tcp/{self._port}"))
         except Exception as e:
             logger.info("UPnP not available: %s", e)
-        self._seen_by_dht.advertised = addrs
+        self._own_addresses = addrs
         if addrs:
             logger.info("Reachable from the internet at: %s", ", ".join(map(str, addrs)))
         else:
-            logger.warning(
-                "This device has no public address, so others can't connect to it over the "
-                "internet. It can still connect to members that do have one."
-            )
+            logger.info("No public address, so others need a relay to reach this device")
         return upnp
 
     async def meet(self) -> list[PeerInfo]:
@@ -417,19 +429,32 @@ class InternetDiscovery:
         who else is there, and leave our own address where keys() says so.
         """
         self.dialed.clear()
+        self._relays.changed = False
         try:
             start = await self._bootstrap()
             if not start:
                 logger.warning("Internet discovery: no DHT node reachable")
                 return []
             found: dict[ID, PeerInfo] = {}
-            for key, announce in self._keys():
-                await self._meet_at(key, announce, start, found)
+            limit = trio.CapacityLimiter(DHT_PARALLEL_KEYS)
+
+            async def meet_at(key: bytes, announce: bool) -> None:
+                async with limit:
+                    await self._meet_at(key, announce, start, found)
+
+            async with trio.open_nursery() as nursery:
+                for key, announce in self._keys():
+                    nursery.start_soon(meet_at, key, announce)
             logger.info("Internet discovery: %d members found", len(found))
             return list(found.values())
         finally:
             with trio.CancelScope(deadline=trio.current_time() + 5, shield=True):
-                await self._for_each(list(self.dialed), self._host.disconnect)
+                await self._for_each(list(self.dialed), self._leave)
+
+    async def _leave(self, node: ID) -> None:
+        # Checked only now, since a member may just have been found behind this node
+        if not self._relays.uses(node):
+            await self._host.disconnect(node)
 
     async def _meet_at(
         self, key: bytes, announce: bool, start: list[ID], found: dict[ID, PeerInfo]
@@ -440,6 +465,8 @@ class InternetDiscovery:
         found.update(here)
         for info in here.values():
             self._on_peer(info)
+        await self._relays.reserve(self.dialed)
+        self._seen_by_dht.advertised = self._own_addresses + self._relays.addresses()
         if announce and self._seen_by_dht.advertised:
 
             async def announce_to(node: ID) -> None:
@@ -505,22 +532,47 @@ class InternetDiscovery:
                 answered.add(peer_id)
                 candidates.update(closer)
 
+        running: set[ID] = set()
+        one_done = trio.Event()
+
+        async def ask_in_background(peer_id: ID) -> None:
+            nonlocal one_done
+            with trio.move_on_after(DHT_QUERY_TIMEOUT):
+                try:
+                    await ask(peer_id)
+                except Exception as e:
+                    logger.debug("DHT request failed: %s", e)
+            running.discard(peer_id)
+            one_done.set()
+            one_done = trio.Event()
+
+        # A node that doesn't answer must not hold up the others
         with trio.move_on_after(DHT_LOOKUP_TIMEOUT):
-            while True:
-                # Nodes that didn't answer make room for the next closest ones
-                alive = [p for p in candidates if p in answered or p not in asked]
-                alive.sort(key=lambda p: dht_distance(key, p))
-                batch = [p for p in alive[:DHT_CLOSEST] if p not in asked][:DHT_PARALLEL]
-                if not batch:
-                    break
-                asked.update(batch)
-                await self._for_each(batch, ask)
+            async with trio.open_nursery() as nursery:
+                while True:
+                    # Nodes that didn't answer make room for the next closest ones
+                    alive = [
+                        p for p in candidates if p in answered or p in running or p not in asked
+                    ]
+                    alive.sort(key=lambda p: dht_distance(key, p))
+                    due = [p for p in alive[:DHT_CLOSEST] if p not in asked]
+                    for peer_id in due[: DHT_PARALLEL - len(running)]:
+                        asked.add(peer_id)
+                        running.add(peer_id)
+                        nursery.start_soon(ask_in_background, peer_id)
+                    if not running:
+                        break
+                    await one_done.wait()
         return sorted(answered, key=lambda p: dht_distance(key, p))[:DHT_CLOSEST]
 
     async def _ask_for_members(self, key: bytes, node: ID, found: dict[ID, PeerInfo]) -> None:
         from libp2p.peer.peerinfo import PeerInfo
 
-        for info in await self._providers._get_providers_from_peer(node, key):
-            addrs = dialable(info.addrs)
+        infos, _ = await self._providers._get_providers_from_peer_with_closers(node, key)
+        for info in infos:
+            addrs = (
+                dialable(info.addrs)[:MAX_MEMBER_ADDRESSES]
+                + usable_circuits(info.addrs, dialable)[:MAX_MEMBER_ADDRESSES]
+            )
             if addrs and info.peer_id != self._host.get_id():
                 found[info.peer_id] = PeerInfo(info.peer_id, addrs)

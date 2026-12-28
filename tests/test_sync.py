@@ -317,7 +317,7 @@ def test_announced_but_missing_records_are_not_asked_for_forever():
     # a announces the record but can't deliver it
     original = sync_module._requested
     net = Net(a, b)
-    sync_module._requested = lambda state, request: []
+    sync_module._requested = lambda state, request, limit: []
     try:
         net.link(a, b)
         net.run(5)
@@ -446,8 +446,87 @@ def test_files_are_only_served_within_their_group(tmp_path):
 
 
 @pytest.mark.parametrize("sizes, expected", [([5, 5], 1), ([6, 5], 2), ([20], 1), ([5, 20, 5], 3)])
-def test_pushes_are_split_by_size(monkeypatch, sizes, expected):
-    monkeypatch.setattr(sync_module, "MAX_ENVELOPES", 10)
-    parts = sync_module._split_by_size([bytes(s) for s in sizes])
+def test_pushes_are_split_by_size(sizes, expected):
+
+    parts = sync_module._split_by_size([bytes(s) for s in sizes], 10)
     assert len(parts) == expected
     assert [len(e) for p in parts for e in p] == sizes
+
+
+def test_messages_through_a_relay_are_small(monkeypatch):
+    a, b = Device("Anna"), Device("Ben")
+    group = _group(a, b)
+    for i in range(30):
+        a.add(group, "x" * 100 + str(i))
+    net = Net(a, b)
+    net.link(a, b)
+    for device, other in ((a, b), (b, a)):
+        device.sync.set_relayed(other.peer, True)
+    sizes = []
+    original = sync_module._requested
+    monkeypatch.setattr(sync_module, "MAX_RELAYED_ENVELOPES", 2_000)
+
+    def requested(state, request, limit):
+        envelopes = original(state, request, limit)
+        sizes.append(sum(map(len, envelopes)))
+        return envelopes
+
+    monkeypatch.setattr(sync_module, "_requested", requested)
+    net.run(3)
+    assert b.titles(group) == a.titles(group)
+    assert len(sizes) > 3
+    assert max(sizes) <= 2_000
+
+
+def test_files_wait_for_a_direct_connection(tmp_path):
+    a, b = Device("Anna", tmp_path), Device("Ben", tmp_path)
+    group = _group(a, b)
+    source = tmp_path / "bill.pdf"
+    source.write_bytes(b"%PDF-" + bytes(600_000))
+    file = a.files.add(source)
+    a.add(group, attachments=(file,))
+    net = Net(a, b)
+    net.link(a, b)
+    for device, other in ((a, b), (b, a)):
+        device.sync.set_relayed(other.peer, True)
+    net.run(100)
+    assert a.titles(group) == b.titles(group)
+    assert b.sync.status(group).relayed == 1
+    assert b.files.received(file.hash) == 0
+
+    # b notices the direct connection first and is turned away once
+    b.sync.set_relayed(a.peer, False)
+    net.run(2)
+    assert not b.files.has(file.hash)
+    a.sync.set_relayed(b.peer, False)
+    net.run(61)
+    assert b.files.has(file.hash)
+    assert b.sync.status(group).relayed == 0
+
+
+def test_download_stops_when_only_a_relay_is_left(tmp_path):
+    a, b = Device("Anna", tmp_path), Device("Ben", tmp_path)
+    group = _group(a, b)
+    source = tmp_path / "bill.pdf"
+    source.write_bytes(b"%PDF-" + random.Random(1).randbytes(900_000))
+    file = a.files.add(source)
+    net = Net(a, b)
+    net.link(a, b)
+    net.run(1)
+    serve = a.sync.request
+
+    def serve_one_piece(now, peer, data):
+        before = b.files.received(file.hash)
+        if before:
+            b.sync.set_relayed(a.peer, True)
+        return serve(now, peer, data)
+
+    a.sync.request = serve_one_piece  # type: ignore[method-assign]
+    a.add(group, attachments=(file,), now=net.now)
+    net.run(5)
+    a.sync.request = serve  # type: ignore[method-assign]
+    received = b.files.received(file.hash)
+    assert 0 < received < file.size
+    b.sync.set_relayed(a.peer, False)
+    net.run(2)
+    assert b.files.has(file.hash)

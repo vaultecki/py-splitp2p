@@ -15,7 +15,7 @@ the Rust version (in German).
 | `records.py`, `messages.py`, `invite.py`, `wire.py` | Data format: records, messages, invitations, CBOR |
 | `crypto.py` | Keys, signatures, encryption |
 | `sync.py` | The sync protocol as a state machine, without any sockets |
-| `network.py`, `discovery.py` | libp2p node; finding devices: mDNS, DHT, UPnP |
+| `network.py`, `discovery.py`, `relay.py` | libp2p node; finding devices: mDNS, DHT, UPnP; connections through relays |
 | `attachments.py` | Receipts: checking, scaling, storing |
 | `config_manager.py` | Configuration file |
 
@@ -70,10 +70,24 @@ IPFS DHT under a key derived from the group secret, which changes daily.
 Outsiders can't look the group up. Note that this
 - publishes the device's IP address to DHT nodes (strangers' computers),
 - asks the router via UPnP to forward the port,
-- needs at least one member who is reachable from the internet: through UPnP,
-  a manual port forwarding of the same port, or a public IPv6 address. There
-  is no relay and no hole punching, so two devices that are both behind
-  carrier-grade NAT (typical for mobile networks) can't connect.
+- keeps a connection to two nodes of that network as relays.
+
+**Relays.** Most devices can't be reached from outside. So each one reserves a
+place at two DHT nodes that offer Circuit Relay v2 (at most 8 attempts per
+round) and leaves these addresses in the DHT, too. Members connect through them
+if there is no direct way. The connection is encrypted between the two devices;
+the relay sees IP addresses, peer ids, times and amounts of data.
+
+Public relays usually cut a connection after 128 KiB or 2 minutes. Therefore
+messages with records are limited to 32 KiB there, files are not transferred at
+all, and a device connects to the same member through a relay at most every 2
+minutes. What has arrived stays, and the next connection continues from there.
+
+**Hole punching.** As soon as two members are connected through a relay, both try
+to open a direct connection at the same moment (DCUtR). If it works, the relayed
+connection is closed and files are fetched. It fails with routers that use a
+different port for every destination, which is common in mobile networks; then
+the relay remains.
 
 ## Security
 

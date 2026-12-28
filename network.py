@@ -30,11 +30,13 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import trio
 
 import sync
+from relay import Relays, is_circuit, is_relayed
 from sync import GroupStatus, Sync
 
 if TYPE_CHECKING:
@@ -63,6 +65,8 @@ MAX_UNPROCESSED = 64 * 1024 * 1024  # all received messages together
 TICK = 1  # seconds, like all times here
 REQUEST_TIMEOUT = 30
 CONNECT_TIMEOUT = 6  # per address
+RELAY_CONNECT_TIMEOUT = 15
+RELAY_PAUSE = 120  # between two relayed connections to the same device
 PING_INTERVAL = 15
 STOP_TIMEOUT = 1.5  # for closing the connections
 PING_TIMEOUT = 10
@@ -90,6 +94,8 @@ class ConnectResult:
 
 
 NetworkEvent = sync.Event | Online | ConnectResult
+
+_WAY = {True: "through a relay", False: "directly"}
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +258,18 @@ class _Target:
     addresses: dict[Any, float] = field(default_factory=dict)  # address → valid until
     failures: int = 0
     next: float = 0
+    next_relayed: float = 0
+
+
+def _dial_only_on_request(host: IHost) -> None:
+    """
+    By default libp2p connects to up to 200 of the nodes it has ever heard of.
+    This cannot be configured without also closing connections we want to keep.
+    """
+
+    async def never() -> None: ...
+
+    host.get_network().auto_connector.start = never  # type: ignore[attr-defined]
 
 
 class Network:
@@ -288,6 +306,7 @@ class Network:
         self._budget: _Budget
         self._nursery: trio.Nursery
         self._internet: InternetDiscovery | None = None
+        self._relays: Relays | None = None
         self._connections: dict[ID, list] = {}
         self._requests: Counter[bytes] = Counter()
         self._targets: dict[ID, _Target] = {}
@@ -377,6 +396,9 @@ class Network:
         from libp2p.crypto.ed25519 import create_new_key_pair
         from libp2p.custom_types import TProtocol
 
+        if not os.environ.get("LIBP2P_DEBUG"):
+            # It warns about every failed attempt, which is normal life here
+            logging.getLogger("libp2p").setLevel(logging.CRITICAL)
         self._token = trio.lowlevel.current_trio_token()
         self._budget = _Budget(MAX_UNPROCESSED)
         self.port = pick_port(self._preferred_port)
@@ -384,6 +406,7 @@ class Network:
         # A lasting key, so others recognize the device after a restart
         key_pair = create_new_key_pair(bytes(self._network_key))
         self._host = new_host(key_pair=key_pair, listen_addrs=listen_addrs)
+        _dial_only_on_request(self._host)
         peer_id = self._host.get_id()
         self._sync = Sync(peer_id.to_bytes(), self._key, self._store, self._files)
         self._host.set_stream_handler(TProtocol(PROTOCOL), self._serve)
@@ -434,20 +457,28 @@ class Network:
                 del self._connections[peer]
                 self._sync.disconnected(now, peer.to_bytes())
         for peer, connections in current.items():
+            relayed = [c for c in connections if is_relayed(c)]
+            only_relayed = len(relayed) == len(connections)
             if peer not in self._connections:
-                logger.info("Connected to %s", peer)
-                self._sync.connected(now, peer.to_bytes())
+                logger.info("Connected to %s %s", peer, _WAY[only_relayed])
+                self._sync.connected(now, peer.to_bytes(), only_relayed)
                 if target := self._targets.get(peer):
                     target.failures = 0
+            elif only_relayed != self._sync.is_relayed(peer.to_bytes()):
+                logger.info("%s is now connected %s", peer, _WAY[only_relayed])
+                self._sync.set_relayed(peer.to_bytes(), only_relayed)
+            if not only_relayed:
+                for connection in relayed:
+                    if not connection.get_streams():  # let running requests finish
+                        self._nursery.start_soon(self._close, connection)
             self._connections[peer] = connections
 
     def _is_dht_node(self, peer: ID) -> bool:
-        """Nodes we only ask for other members."""
-        return (
-            self._internet is not None
-            and peer in self._internet.dialed
-            and not self._sync.is_connected(peer.to_bytes())
+        """Nodes we only ask for other members or use as a relay."""
+        used = (self._internet is not None and peer in self._internet.dialed) or (
+            self._relays is not None and self._relays.uses(peer)
         )
+        return used and not self._sync.is_connected(peer.to_bytes())
 
     def _after_sync(self) -> None:
         """Does what the protocol asks for."""
@@ -478,21 +509,33 @@ class Network:
             except Exception as e:
                 logger.debug("Cannot disconnect: %s", e)
 
+    @staticmethod
+    async def _close(connection: Any) -> None:
+        with trio.move_on_after(PING_TIMEOUT):
+            try:
+                await connection.close()
+            except Exception as e:
+                logger.debug("Cannot close a connection: %s", e)
+
     async def _ping_loop(self) -> None:
         """Notices devices that vanished without saying goodbye."""
         from libp2p.host.ping import PingService
 
-        service = PingService(self._host)
         failures: Counter[ID] = Counter()
 
         async def ping(peer: ID) -> None:
+            # A service keeps its stream for the next ping, which fails if the
+            # other side has closed the idle stream by then
+            service = PingService(self._host)
             with trio.move_on_after(PING_TIMEOUT):
                 try:
                     await service.ping(peer)
                     failures.pop(peer, None)
                     return
                 except Exception as e:
-                    logger.debug("Ping failed: %s", e)
+                    logger.debug("Ping to %s failed: %s", peer, repr(e))
+                finally:
+                    await service.aclose()
             failures[peer] += 1
             if failures[peer] >= MAX_PING_FAILURES:
                 del failures[peer]
@@ -502,7 +545,8 @@ class Network:
         while True:
             await trio.sleep(PING_INTERVAL)
             async with trio.open_nursery() as nursery:
-                for peer in list(self._connections):
+                relays = self._relays.reserved if self._relays else []
+                for peer in {*self._connections, *relays}:
                     nursery.start_soon(ping, peer)
 
     # ------------------------------------------------------------------
@@ -524,7 +568,7 @@ class Network:
                     size = await _read_length(stream, self._message_limit(peer))
                     async with self._budget.reserve(size):
                         data = await _read_exactly(stream, size)
-                        if not self._sync.is_connected(peer):
+                        if not self._sync.is_connected(peer) or self._sync.is_relayed(peer):
                             self._watch_connections()
                         answer = self._sync.request(time.monotonic(), peer, data)
                     self._after_sync()
@@ -586,11 +630,20 @@ class Network:
             target.addresses = {a: t for a, t in target.addresses.items() if t > now}
             if not target.addresses:
                 del self._targets[peer]
-            elif target.next <= now and peer not in self._connections:
-                late = target.failures >= len(RETRY)
-                target.next = now + (RETRY_LATER if late else RETRY[target.failures])
-                target.failures += 1
-                self._nursery.start_soon(self._dial, peer, list(target.addresses))
+            elif target.next <= now and (
+                peer not in self._connections or self._sync.is_relayed(peer.to_bytes())
+            ):
+                # The latest addresses first, but relays only if nothing else works
+                addresses = sorted(target.addresses, key=lambda a: -target.addresses[a])
+                direct = [a for a in addresses if not is_circuit(a)]
+                circuits = [a for a in addresses if is_circuit(a)]
+                if peer in self._connections or target.next_relayed > now:
+                    circuits = []
+                if direct or circuits:
+                    late = target.failures >= len(RETRY)
+                    target.next = now + (RETRY_LATER if late else RETRY[target.failures])
+                    target.failures += 1
+                    self._nursery.start_soon(self._dial, peer, direct + circuits)
 
     async def _dial(self, peer: ID, addresses: list) -> bool:
         """Connects to a device, trying its addresses one by one."""
@@ -600,15 +653,28 @@ class Network:
             return False
         self._dialing.add(peer)
         try:
+            swarm: Any = self._host.get_network()
             for address in addresses:
-                if peer in self._host.get_connected_peers():
+                connections = swarm.get_connections(peer)
+                if any(not is_relayed(c) for c in connections) or (
+                    connections and is_circuit(address)
+                ):
                     break
-                with trio.move_on_after(CONNECT_TIMEOUT):
+                circuit = is_circuit(address)
+                with trio.move_on_after(RELAY_CONNECT_TIMEOUT if circuit else CONNECT_TIMEOUT):
                     try:
-                        self._host.get_peerstore().clear_addrs(peer)
-                        await self._host.connect(PeerInfo(peer, [address]))
+                        if circuit:
+                            if self._relays:
+                                await self._relays.dial(peer, address)
+                        elif connections:  # connect() would be content with the relay
+                            await swarm.dial_addr(address, peer)
+                        else:
+                            self._host.get_peerstore().clear_addrs(peer)
+                            await self._host.connect(PeerInfo(peer, [address]))
                     except Exception as e:
                         logger.debug("Cannot connect to %s at %s: %s", peer, address, e)
+                if circuit and (target := self._targets.get(peer)):
+                    target.next_relayed = time.monotonic() + RELAY_PAUSE
             return peer in self._host.get_connected_peers()
         finally:
             self._dialing.discard(peer)
@@ -668,6 +734,13 @@ class Network:
         except Exception as e:
             logger.warning("No search in the local network: %s", repr(e))
 
+    @staticmethod
+    async def _run_relays(relays: Relays) -> None:
+        try:
+            await relays.run()
+        except Exception as e:
+            logger.error("Connections through relays are not possible: %s", repr(e))
+
     def _dht_keys(self) -> list[tuple[bytes, bool]]:
         """Of today, where we leave our address, and of yesterday."""
         today = int(time.time()) // 86_400
@@ -677,12 +750,20 @@ class Network:
         ]
 
     async def _internet_discovery(self) -> None:
-        from discovery import InternetDiscovery
 
+        from discovery import InternetDiscovery, dialable
+
+        def is_member(peer: ID) -> bool:
+            return self._sync.is_greeted(peer.to_bytes())
+
+        usable = partial(dialable, public_only=not self._local_only)
+        self._relays = Relays(self._host, usable, is_member)
+        self._nursery.start_soon(self._run_relays, self._relays)
         try:
             self._internet = InternetDiscovery(
                 self._host,
                 self.port,
+                self._relays,
                 self._dht_keys,
                 lambda info: self._add_target(info, INTERNET_ADDRESS_AGE),
                 lambda: not any(status.peers for status in self._status.values()),

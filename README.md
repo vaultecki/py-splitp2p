@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/vaultecki/py-splitp2p/actions/workflows/ci.yml/badge.svg)](https://github.com/vaultecki/py-splitp2p/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue)
+![Python](https://img.shields.io/badge/python-3.12%20%E2%80%93%203.14-blue)
 
 [Handbook](docs/handbook.md) · [How it works](docs/architecture.md) · [Development](docs/development.md)
 
@@ -37,8 +37,7 @@ takes to join.
 
 ## Installation
 
-Needs Python 3.12 or 3.13. (On 3.14, libp2p's dependency `coincurve`
-currently fails to install.)
+Needs Python 3.12 or newer (tested with 3.12 and 3.14).
 
 ```bash
 sudo apt install python3-tk   # Debian/Ubuntu; Arch/CachyOS: sudo pacman -S tk
@@ -57,8 +56,8 @@ expense. The [handbook](docs/handbook.md) explains the rest.
 
 ## Status
 
-A working prototype. Two physical devices and connections over the internet
-are not tested yet, so don't rely on it as your only record. More in the
+A working prototype. Two physical devices in different networks are not
+tested yet, so don't rely on it as your only record. More in the
 [known limitations](docs/handbook.md#known-limitations).
 
 There is also a [Rust version](https://github.com/vaultecki/rust-splitp2p) in
