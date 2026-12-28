@@ -24,7 +24,17 @@ from dataclasses import dataclass
 def ledger_cache_key(expenses: Sequence, settlements: Sequence = ()) -> int:
     """Hash of current state. Recompute ledger only when this changes."""
     return hash(
-        tuple((e.id, e.timestamp, e.is_deleted, e.lamport_clock) for e in expenses)
+        tuple(
+            (
+                e.id,
+                e.timestamp,
+                e.is_deleted,
+                e.lamport_clock,
+                # Splits sync separately and may arrive after their expense
+                tuple((s.payer_key, s.debtor_key, s.amount) for s in e.splits),
+            )
+            for e in expenses
+        )
         + tuple((s.id, s.timestamp, s.is_deleted, s.lamport_clock) for s in settlements)
     )
 
@@ -48,10 +58,11 @@ def compute_balances(expenses: Sequence, settlements: Sequence = ()) -> dict[str
     for exp in expenses:
         if exp.is_deleted:
             continue
-        # Payer gets credit for the full amount
-        bal[exp.author_pubkey] = bal.get(exp.author_pubkey, 0) + exp.amount
-        # Each debtor owes their share
+        # Credit whoever paid (not necessarily the expense's author) and debit
+        # the debtor, share by share. Balances therefore always sum to zero,
+        # even while some splits have not been synced yet.
         for s in exp.splits:
+            bal[s.payer_key] = bal.get(s.payer_key, 0) + s.amount
             bal[s.debtor_key] = bal.get(s.debtor_key, 0) - s.amount
 
     for s in settlements:

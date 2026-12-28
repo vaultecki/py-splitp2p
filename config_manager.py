@@ -11,6 +11,8 @@ directory creation and error handling.
 import json
 import logging
 import os
+import stat
+import time
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,7 @@ class ConfigManager:
         self.config_path = self._get_config_path(app_name)
         self.config_file = self.config_path / filename
         self.data: dict[str, Any] = {}
+        self._unreadable = False
         self._ensure_directory_exists()
         self.load()
 
@@ -86,31 +89,56 @@ class ConfigManager:
         """
         Loads configuration from file.
 
-        If file does not exist or is invalid, starts with empty config.
+        If file does not exist or is invalid, starts with empty config. An
+        invalid file is kept as "<name>.corrupt-<time>", since it may hold the
+        user's private key and group keys.
         Does not raise exceptions - logs warnings instead.
         """
+        self._unreadable = False
         try:
             if not self.config_file.exists():
                 logger.info("Config file not found, starting with empty config")
                 self.data = {}
                 return
 
+            self._restrict_permissions()
             with self.config_file.open(encoding="utf-8") as f:
                 self.data = json.load(f)
                 logger.info(f"Loaded config with {len(self.data)} entries")
 
-        except json.JSONDecodeError as e:
-            logger.warning(f"Config file invalid JSON: {e}. Starting with empty config.")
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            backup = self.config_file.with_name(f"{self.config_file.name}.corrupt-{time.time_ns()}")
+            logger.warning(f"Config file invalid: {e}. Starting with empty config.")
             self.data = {}
+            try:
+                self.config_file.rename(backup)
+                logger.warning(f"Invalid config kept as {backup}")
+            except OSError as move_error:
+                logger.error(f"Could not back up invalid config: {move_error}")
+                self._unreadable = True
         except OSError as e:
             logger.warning(f"Could not read config file: {e}. Starting with empty config.")
             self.data = {}
+            self._unreadable = True
+
+    def _restrict_permissions(self) -> None:
+        """The config holds private keys: readable by its owner only (POSIX)."""
+        if os.name != "posix":
+            return
+        try:
+            mode = stat.S_IMODE(self.config_file.stat().st_mode)
+            if mode & 0o077:
+                self.config_file.chmod(0o600)
+        except OSError as e:
+            logger.warning(f"Could not restrict config file permissions: {e}")
 
     def save(self) -> None:
         """
         Saves configuration to file.
 
-        Creates formatted JSON with 4-space indentation.
+        Creates formatted JSON with 4-space indentation. Written to a temporary
+        file first and then swapped in, so a crash never leaves a half-written
+        config behind. Readable by the owner only.
 
         Raises:
             IOError: if file cannot be written
@@ -119,8 +147,22 @@ class ConfigManager:
             # Ensure directory still exists
             self._ensure_directory_exists()
 
-            with self.config_file.open("w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=4, ensure_ascii=False)
+            if self._unreadable:
+                raise OSError("existing config could not be read, refusing to overwrite it")
+
+            target = self.config_file.resolve()  # keep a symlinked config a symlink
+            tmp = target.with_name(target.name + ".tmp")
+            tmp.unlink(missing_ok=True)
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, indent=4, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                tmp.replace(target)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
 
             logger.debug(f"Saved config with {len(self.data)} entries")
 

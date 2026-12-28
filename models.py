@@ -21,6 +21,7 @@ Wire format for network sync:
   decrypted, signature verified, then saved via storage.save_*().
 """
 
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -90,6 +91,38 @@ def format_amount(amount: int, currency: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Record IDs
+# ---------------------------------------------------------------------------
+
+_ID_PREFIX_LEN = 32  # hex chars of the author's public key = 128 bits
+_PUBKEY_RE = re.compile(r"[0-9a-f]{64}")
+_UUID_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def new_record_id(author_pubkey: str) -> str:
+    """
+    "<first 32 hex chars of the author's public key>-<uuid4>"
+
+    Binding the id to its author lets every device detect a record that reuses
+    somebody else's id, even if it has never seen the original.
+    """
+    return f"{author_pubkey[:_ID_PREFIX_LEN]}-{uuid.uuid4()}"
+
+
+def is_id_of_author(record_id: object, author_pubkey: object) -> bool:
+    """True if record_id is well-formed and was issued for this author."""
+    if not isinstance(record_id, str) or not isinstance(author_pubkey, str):
+        return False
+    prefix, sep, rest = record_id.partition("-")
+    return (
+        sep == "-"
+        and _PUBKEY_RE.fullmatch(author_pubkey) is not None
+        and prefix == author_pubkey[:_ID_PREFIX_LEN]
+        and _UUID_RE.fullmatch(rest) is not None
+    )
+
+
+# ---------------------------------------------------------------------------
 # User (maps to users table)
 # ---------------------------------------------------------------------------
 
@@ -149,12 +182,12 @@ class User:
 class Split:
     id: str
     belongs_to: str  # expense.id
-    payer_key: str  # who paid (= expense author)
+    payer_key: str  # who paid (not necessarily the expense author)
     debtor_key: str  # who owes
     amount: int  # smallest currency unit
-    author_pubkey: str
+    author_pubkey: str  # who signed it (= expense author)
     timestamp: int
-    lamport_clock: int
+    lamport_clock: int  # always equal to the clock of the expense version it belongs to
     signature: str = ""
 
     def canonical_bytes(self) -> bytes:
@@ -208,7 +241,7 @@ class Split:
         lamport_clock: int = 0,
     ) -> "Split":
         return cls(
-            id=str(uuid.uuid4()),
+            id=new_record_id(author_pubkey),
             belongs_to=belongs_to,
             payer_key=payer_key,
             debtor_key=debtor_key,
@@ -220,9 +253,16 @@ class Split:
 
 
 def split_equally(
-    expense_id: str, amount: int, payer_key: str, debtor_keys: list[str], lamport_clock: int = 0
+    expense_id: str,
+    amount: int,
+    payer_key: str,
+    debtor_keys: list[str],
+    lamport_clock: int = 0,
+    *,
+    author_pubkey: str,
 ) -> list[Split]:
-    """Integer-exact equal split. Remainder goes to first debtor."""
+    """Integer-exact equal split. Remainder goes to first debtor.
+    author_pubkey is the expense's author, who signs the splits."""
     n = len(debtor_keys)
     if n == 0:
         return []
@@ -236,7 +276,7 @@ def split_equally(
                 payer_key=payer_key,
                 debtor_key=dk,
                 amount=share + (remainder if i == 0 else 0),
-                author_pubkey=payer_key,
+                author_pubkey=author_pubkey,
                 lamport_clock=lamport_clock,
             )
         )
@@ -244,7 +284,12 @@ def split_equally(
 
 
 def split_custom(
-    expense_id: str, payer_key: str, amounts: dict[str, int], lamport_clock: int = 0
+    expense_id: str,
+    payer_key: str,
+    amounts: dict[str, int],
+    lamport_clock: int = 0,
+    *,
+    author_pubkey: str,
 ) -> list[Split]:
     """Custom amounts per debtor pubkey."""
     return [
@@ -253,7 +298,7 @@ def split_custom(
             payer_key=payer_key,
             debtor_key=dk,
             amount=amt,
-            author_pubkey=payer_key,
+            author_pubkey=author_pubkey,
             lamport_clock=lamport_clock,
         )
         for dk, amt in amounts.items()
@@ -266,6 +311,8 @@ def split_by_percent(
     amount: int,
     percentages: dict[str, float],
     lamport_clock: int = 0,
+    *,
+    author_pubkey: str,
 ) -> list[Split]:
     """Splits amount proportionally to percentages (normalized, need not sum to 100)."""
     total_pct = sum(percentages.values())
@@ -280,7 +327,7 @@ def split_by_percent(
             payer_key=payer_key,
             debtor_key=dk,
             amount=share,
-            author_pubkey=payer_key,
+            author_pubkey=author_pubkey,
             lamport_clock=lamport_clock,
         )
         for dk, share in zip(keys, shares, strict=True)
@@ -316,6 +363,11 @@ class Expense:
         """Epoch seconds to sort/show by: the expense's actual date, falling
         back to the record's creation timestamp if unset."""
         return self.expense_date or self.timestamp
+
+    @property
+    def payer_key(self) -> str:
+        """Who paid. Stored on the splits; falls back to the author without any."""
+        return self.splits[0].payer_key if self.splits else self.author_pubkey
 
     def canonical_bytes(self) -> bytes:
         """Deterministic bytes for Ed25519 signing. No local-only fields."""
@@ -382,7 +434,7 @@ class Expense:
     ) -> "Expense":
         now = int(time.time())
         return cls(
-            id=str(uuid.uuid4()),
+            id=new_record_id(author_pubkey),
             group_id=group_id,
             timestamp=now,
             expense_date=expense_date or now,
@@ -492,7 +544,7 @@ class Settlement:
         lamport_clock: int = 0,
     ) -> "Settlement":
         return cls(
-            id=str(uuid.uuid4()),
+            id=new_record_id(author_pubkey),
             group_id=group_id,
             timestamp=int(time.time()),
             lamport_clock=lamport_clock,
@@ -566,7 +618,7 @@ class UserComment:
         cls, belongs_to: str, comment: str, author_pubkey: str, lamport_clock: int = 0
     ) -> "UserComment":
         return cls(
-            id=str(uuid.uuid4()),
+            id=new_record_id(author_pubkey),
             belongs_to=belongs_to,
             timestamp=int(time.time()),
             lamport_clock=lamport_clock,
@@ -600,14 +652,18 @@ class Attachment:
     signature: str = ""
     # LOCAL ONLY — excluded from canonical_bytes and to_wire_dict
     is_stored: int = ATTACHMENT_NOT_STORED
+    is_deleted: int = 0  # 0=active, 1=removed from the expense (synced tombstone)
 
     def canonical_bytes(self) -> bytes:
         """is_stored is intentionally excluded."""
+        # Appended only for tombstones, so signatures made before is_deleted
+        # existed stay valid.
+        tombstone = "|deleted" if self.is_deleted else ""
         return (
             f"{self.id}|{self.belongs_to}|{self.sha256}"
             f"|{self.filename}|{self.mime or ''}|{self.size or 0}"
             f"|{self.author_pubkey}|{self.timestamp}"
-            f"|{self.lamport_clock}"
+            f"|{self.lamport_clock}{tombstone}"
         ).encode()
 
     def to_wire_dict(self) -> dict:
@@ -622,6 +678,7 @@ class Attachment:
             "filename": self.filename,
             "mime": self.mime,
             "size": self.size,
+            "is_deleted": self.is_deleted,
             "signature": self.signature,
         }
 
@@ -638,6 +695,7 @@ class Attachment:
             mime=d.get("mime"),
             size=d.get("size"),
             signature=d.get("signature", ""),
+            is_deleted=d.get("is_deleted", 0),
             is_stored=ATTACHMENT_NOT_STORED,
         )  # always reset on receive
 
@@ -653,7 +711,7 @@ class Attachment:
         lamport_clock: int = 0,
     ) -> "Attachment":
         return cls(
-            id=str(uuid.uuid4()),
+            id=new_record_id(author_pubkey),
             belongs_to=belongs_to,
             timestamp=int(time.time()),
             lamport_clock=lamport_clock,

@@ -142,7 +142,7 @@ before publishing; the encrypted blob is hex-encoded into the `data` field.
 ```json
 {
   "type":      "expense",
-  "id":        "uuid",
+  "id":        "<author key prefix>-<uuid>",
   "timestamp": 1712345678,
   "data":      "hex-encoded encrypted record"
 }
@@ -167,7 +167,7 @@ who knows the topic UUID. Everything else requires the group key to decrypt.
 Stream protocol on `/splitp2p/history/1.0`.
 Triggered on peer connect — bidirectional delta sync.
 
-**Step 1 — Client → Server (request):**
+**Step 1 — Client → Server (request, terminated by a newline):**
 ```json
 {
   "topic": "splitp2p-{uuid}",
@@ -209,7 +209,9 @@ Records the server is missing are pushed via GossipSub broadcast
 
 Binary stream protocol on `/splitp2p/files/1.0`.
 
-**Request:** client sends the 64-char hex SHA-256 of the file.
+**Request:** client sends the 64-char lowercase hex SHA-256 of the file.
+Anything else is refused, as is any file that isn't an active attachment of
+an active expense in the current group.
 
 **Response:** server sends encrypted chunks, then an EOF sentinel:
 ```
@@ -242,6 +244,19 @@ method returns a deterministic byte representation of its synced fields
 The signature is stored inside the encrypted blob for most record types;
 user records are signed but sent in the clear (see above).
 
+Beyond the signature, a receiver enforces:
+- Records must belong to the current group.
+- A record's id must have been issued by its author. It has the form
+  `<first 32 hex chars of the author's public key>-<uuid4>`, so nobody can
+  occupy the id of someone else's record. For splits and attachments the same
+  applies to the id of their expense.
+- Only a record's original author can change or delete it.
+- Splits are signed by the expense's author (even if someone else paid, see
+  `payer_key`) and carry the Lamport clock of the expense version they belong
+  to. Splits of older versions are discarded.
+- Attachments must be signed by the author of their expense. Removing or
+  replacing one publishes a tombstone (`is_deleted = 1`).
+
 ---
 
 ## Cryptography
@@ -265,23 +280,25 @@ ensures only group members can read the data regardless of transport.
 `config_manager.py` writes it as plain hex (`private_key_hex`) into
 `config.json` in the OS config directory (e.g. `~/.config/SplitP2P/config.json`
 on Linux) with no OS keychain integration and no passphrase. Anyone with
-filesystem read access to that file can impersonate the user's identity
-in any group they're a member of. This is separate from the group key
+read access to that file can impersonate the user's identity
+in any group they're a member of. On Linux/macOS the config file and the
+database (which holds the group keys) are therefore restricted to their
+owner (mode 600). This is separate from the group key
 (which is meant to be shared) — it's the per-device signing key, and it
-currently has no protection at rest.
+currently has no protection at rest beyond those file permissions.
 
 ---
 
 ## CRDT Merge
 
-Concurrent edits are resolved with three-level priority (`storage._wins`):
+Only the original author can write a record, so conflicts can only arise
+between versions by the same author (`storage._wins`):
 
 1. **Lamport clock** — higher wins
 2. **Timestamp** — higher wins (tiebreak)
-3. **Author pubkey** — lexicographically higher wins (deterministic tiebreak)
 
 Deletes are implemented as tombstones (`is_deleted = 1`) and win or lose
-against other writes using the exact same three-level comparison — a
+against other writes using the exact same comparison — a
 tombstone is not automatically prioritized, it just competes as a normal
 write with whatever Lamport clock it carries.
 
@@ -289,6 +306,12 @@ write with whatever Lamport clock it carries.
 
 ## Known issues
 
+- All devices of a group must run the same version: the history request is now
+  newline-terminated, so older clients can't fetch history from newer ones,
+  and records from older versions are refused (see below).
+- Records created before ids were bound to their author (plain UUIDs) stay
+  visible on the device that has them, but other devices refuse them, even
+  after editing. Delete and re-create them if they should sync.
 - **P2P sync between two devices is not end-to-end tested.** The libp2p
   version this project actually installs (0.6.0) is a large jump from what
   used to be pinned (`>=0.1.5`), with breaking API changes (`GossipSub()`

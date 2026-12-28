@@ -12,6 +12,7 @@ from ledger import (
 class FakeSplit:
     debtor_key: str
     amount: int
+    payer_key: str
 
 
 @dataclass
@@ -39,7 +40,7 @@ class FakeSettlement:
 def make_expense(payer, shares: dict, amount=None, **kw):
     amount = amount if amount is not None else sum(shares.values())
     exp = FakeExpense(id="e1", author_pubkey=payer, amount=amount, **kw)
-    exp.splits = [FakeSplit(debtor_key=k, amount=v) for k, v in shares.items()]
+    exp.splits = [FakeSplit(debtor_key=k, amount=v, payer_key=payer) for k, v in shares.items()]
     return exp
 
 

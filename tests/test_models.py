@@ -7,6 +7,8 @@ from models import (
     UserComment,
     format_amount,
     from_minor,
+    is_id_of_author,
+    new_record_id,
     split_by_percent,
     split_custom,
     split_equally,
@@ -30,14 +32,14 @@ def test_format_amount():
 
 
 def test_split_equally_exact_division():
-    splits = split_equally("exp1", 1000, "alice", ["alice", "bob"])
+    splits = split_equally("exp1", 1000, "alice", ["alice", "bob"], author_pubkey="alice")
     assert [s.amount for s in splits] == [500, 500]
     assert all(s.belongs_to == "exp1" for s in splits)
     assert all(s.payer_key == "alice" for s in splits)
 
 
 def test_split_equally_remainder_goes_to_first_debtor():
-    splits = split_equally("exp1", 100, "alice", ["alice", "bob", "carol"])
+    splits = split_equally("exp1", 100, "alice", ["alice", "bob", "carol"], author_pubkey="alice")
     amounts = [s.amount for s in splits]
     assert sum(amounts) == 100
     assert amounts[0] == 34  # 100 // 3 = 33, remainder 1 -> first gets 34
@@ -46,37 +48,43 @@ def test_split_equally_remainder_goes_to_first_debtor():
 
 
 def test_split_equally_no_debtors_returns_empty():
-    assert split_equally("exp1", 100, "alice", []) == []
+    assert split_equally("exp1", 100, "alice", [], author_pubkey="alice") == []
 
 
 def test_split_custom():
-    splits = split_custom("exp1", "alice", {"alice": 200, "bob": 800})
+    splits = split_custom("exp1", "alice", {"alice": 200, "bob": 800}, author_pubkey="alice")
     by_debtor = {s.debtor_key: s.amount for s in splits}
     assert by_debtor == {"alice": 200, "bob": 800}
 
 
 def test_split_by_percent_sums_to_total_amount():
-    splits = split_by_percent("exp1", "alice", 100, {"alice": 50.0, "bob": 50.0})
+    splits = split_by_percent(
+        "exp1", "alice", 100, {"alice": 50.0, "bob": 50.0}, author_pubkey="alice"
+    )
     assert sum(s.amount for s in splits) == 100
     assert {s.amount for s in splits} == {50}
 
 
 def test_split_by_percent_normalizes_when_not_100():
     # 25/25 -> effectively 50/50 of the total amount
-    splits = split_by_percent("exp1", "alice", 100, {"alice": 25.0, "bob": 25.0})
+    splits = split_by_percent(
+        "exp1", "alice", 100, {"alice": 25.0, "bob": 25.0}, author_pubkey="alice"
+    )
     assert sum(s.amount for s in splits) == 100
     amounts = sorted(s.amount for s in splits)
     assert amounts == [50, 50]
 
 
 def test_split_by_percent_handles_rounding_remainder():
-    splits = split_by_percent("exp1", "alice", 100, {"a": 33.3, "b": 33.3, "c": 33.4})
+    splits = split_by_percent(
+        "exp1", "alice", 100, {"a": 33.3, "b": 33.3, "c": 33.4}, author_pubkey="alice"
+    )
     assert sum(s.amount for s in splits) == 100
 
 
 def test_split_by_percent_empty_or_zero_returns_empty():
-    assert split_by_percent("exp1", "alice", 100, {}) == []
-    assert split_by_percent("exp1", "alice", 100, {"a": 0.0, "b": 0.0}) == []
+    assert split_by_percent("exp1", "alice", 100, {}, author_pubkey="alice") == []
+    assert split_by_percent("exp1", "alice", 100, {"a": 0.0, "b": 0.0}, author_pubkey="alice") == []
 
 
 def test_expense_wire_dict_roundtrip():
@@ -87,7 +95,7 @@ def test_expense_wire_dict_roundtrip():
         author_pubkey="alice",
         category="Food & Drink",
     )
-    exp.splits = split_equally(exp.id, exp.amount, "alice", ["alice", "bob"])
+    exp.splits = split_equally(exp.id, exp.amount, "alice", ["alice", "bob"], author_pubkey="alice")
     restored = Expense.from_wire_dict(exp.to_wire_dict())
     assert restored.id == exp.id
     assert restored.amount == exp.amount
@@ -208,3 +216,39 @@ def test_split_wire_dict_roundtrip():
     restored = Split.from_wire_dict(s.to_wire_dict())
     assert restored.debtor_key == "bob"
     assert restored.amount == 500
+
+
+def test_record_id_is_bound_to_its_author():
+    alice, bob = "a" * 64, "b" * 64
+    rid = new_record_id(alice)
+    assert is_id_of_author(rid, alice)
+    assert new_record_id(alice) != rid
+    assert not is_id_of_author(rid, bob)
+
+
+def test_malformed_record_ids_are_refused():
+    alice = "a" * 64
+    uid = "550e8400-e29b-41d4-a716-446655440000"
+    for bad in (
+        uid,
+        "a" * 32,
+        f"{'a' * 31}-{uid}",
+        f"{'a' * 32}-{uid}x",
+        f"{'a' * 32}-",
+        "",
+        None,
+        5,
+    ):
+        assert not is_id_of_author(bad, alice)
+    assert not is_id_of_author(f"{'a' * 32}-{uid}", "a" * 32)  # truncated key
+
+
+def test_splits_are_authored_by_the_expense_author_not_the_payer():
+    alice, bob = "a" * 64, "b" * 64
+    for (s,) in (
+        split_equally("e", 100, bob, [bob], author_pubkey=alice),
+        split_custom("e", bob, {bob: 100}, author_pubkey=alice),
+        split_by_percent("e", bob, 100, {bob: 100.0}, author_pubkey=alice),
+    ):
+        assert (s.payer_key, s.author_pubkey) == (bob, alice)
+        assert is_id_of_author(s.id, alice)
