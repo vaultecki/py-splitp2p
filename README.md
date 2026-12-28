@@ -24,6 +24,9 @@ pip install -e .
 python main.py
 ```
 
+Use Python 3.12 or 3.13: on 3.14, libp2p's dependency `coincurve` currently
+fails to install.
+
 **tkinter** is required but not pip-installable on some distros:
 ```bash
 sudo apt install python3-tk   # Debian/Ubuntu

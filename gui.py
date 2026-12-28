@@ -115,7 +115,7 @@ def _combobox(parent, var, values, **kw):
 
 class DatePickerFrame(tk.Frame):
     """
-    Compact date picker with spinboxes for day/month/year.
+    Compact date picker with spinboxes in ISO order (year-month-day).
     get_date() -> Unix timestamp of selected day at 00:00 local time
     set_date(ts) sets the date from a Unix timestamp.
     """
@@ -126,8 +126,8 @@ class DatePickerFrame(tk.Frame):
 
         dt = datetime.datetime.fromtimestamp(initial_ts or time.time())
 
-        self._day = tk.StringVar(value=str(dt.day))
-        self._month = tk.StringVar(value=str(dt.month))
+        self._day = tk.StringVar(value=f"{dt.day:02d}")
+        self._month = tk.StringVar(value=f"{dt.month:02d}")
         self._year = tk.StringVar(value=str(dt.year))
 
         spin_kw = {
@@ -140,32 +140,19 @@ class DatePickerFrame(tk.Frame):
             "highlightthickness": 0,
         }
 
-        tk.Spinbox(
-            self,
-            from_=1,
-            to=31,
-            textvariable=self._day,
-            width=3,
-            **spin_kw,  # type: ignore[arg-type]
-        ).pack(side="left")
-        _lbl(self, ".", fg=FG_MUTED, bg=BG, padx=2).pack(side="left")
-        tk.Spinbox(
-            self,
-            from_=1,
-            to=12,
-            textvariable=self._month,
-            width=3,
-            **spin_kw,  # type: ignore[arg-type]
-        ).pack(side="left")
-        _lbl(self, ".", fg=FG_MUTED, bg=BG, padx=2).pack(side="left")
-        tk.Spinbox(
-            self,
-            from_=2000,
-            to=2099,
-            textvariable=self._year,
-            width=5,
-            **spin_kw,  # type: ignore[arg-type]
-        ).pack(side="left")
+        fields = ((self._year, 2000, 2099, 5), (self._month, 1, 12, 3), (self._day, 1, 31, 3))
+        for i, (var, low, high, width) in enumerate(fields):
+            if i:
+                _lbl(self, "-", fg=FG_MUTED, bg=BG, padx=2).pack(side="left")
+            tk.Spinbox(
+                self,
+                from_=low,
+                to=high,
+                textvariable=var,
+                width=width,
+                format="%02.0f",
+                **spin_kw,  # type: ignore[arg-type]
+            ).pack(side="left")
 
     def get_date(self) -> int:
         """Unix timestamp of selected day at 00:00 local time."""
@@ -184,8 +171,8 @@ class DatePickerFrame(tk.Frame):
         import datetime
 
         dt = datetime.datetime.fromtimestamp(ts)
-        self._day.set(str(dt.day))
-        self._month.set(str(dt.month))
+        self._day.set(f"{dt.day:02d}")
+        self._month.set(f"{dt.month:02d}")
         self._year.set(str(dt.year))
 
 
@@ -1913,7 +1900,7 @@ class ExportDialog(tk.Toplevel):
                     w.writerow(
                         [
                             "Expense",
-                            time.strftime("%d.%m.%Y", time.localtime(e.display_date())),
+                            time.strftime("%Y-%m-%d", time.localtime(e.display_date())),
                             e.description,
                             e.category,
                             format_amount(e.amount, self.currency),
@@ -1931,7 +1918,7 @@ class ExportDialog(tk.Toplevel):
                     w.writerow(
                         [
                             "Payment",
-                            time.strftime("%d.%m.%Y", time.localtime(s.display_date())),
+                            time.strftime("%Y-%m-%d", time.localtime(s.display_date())),
                             self._member_name(s.from_key),
                             self._member_name(s.to_key),
                             format_amount(s.amount, self.currency),
@@ -2036,7 +2023,7 @@ class ExportDialog(tk.Toplevel):
             for e in sorted(self.expenses, key=lambda x: x.display_date()):
                 pct = e.amount / _exp_total * 100
                 row(
-                    time.strftime("%d.%m.%Y", time.localtime(e.display_date())),
+                    time.strftime("%Y-%m-%d", time.localtime(e.display_date())),
                     e.description,
                     e.category,
                     f"{format_amount(e.amount, self.currency)} {self.currency}",
@@ -2059,7 +2046,7 @@ class ExportDialog(tk.Toplevel):
             row("Date", "From", "To", "Amount", "", "", bold=True, color=(80, 80, 80))
             for s in sorted(self.settlements, key=lambda x: x.display_date()):
                 row(
-                    time.strftime("%d.%m.%Y", time.localtime(s.display_date())),
+                    time.strftime("%Y-%m-%d", time.localtime(s.display_date())),
                     self._member_name(s.from_key),
                     self._member_name(s.to_key),
                     f"{format_amount(s.amount, self.currency)} {self.currency}",
@@ -2372,7 +2359,7 @@ class ActivityLogWindow(tk.Toplevel):
 
     def _render_row(self, ts: int, level: str, msg: str):
         color = self.LEVEL_COLOR.get(level, FG_MUTED)
-        ts_str = time.strftime("%d.%m.%Y  %H:%M:%S", time.localtime(ts))
+        ts_str = time.strftime("%Y-%m-%d  %H:%M:%S", time.localtime(ts))
         query = self._search_var.get().lower().strip()
 
         row = tk.Frame(self._inner, bg=PANEL, padx=12, pady=7)
@@ -2459,10 +2446,10 @@ class ActivityLogWindow(tk.Toplevel):
             return
         with Path(path).open("w", encoding="utf-8") as f:
             f.write("SplitP2P - Activity Log\n")
-            f.write(f"Exported: {time.strftime('%d.%m.%Y %H:%M:%S')}\n")
+            f.write(f"Exported: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write("=" * 60 + "\n\n")
             for ts, lvl, msg in self._all_entries:
-                ts_str = time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(ts))
+                ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
                 f.write(f"[{ts_str}] [{lvl.upper():4s}]  {msg}\n")
         mb.showinfo("Exported", "Log saved:\n" + path, parent=self)
 
@@ -3796,7 +3783,7 @@ class App(tk.Tk):
         )
         _lbl(top, "  " + exp.description, fg=FG, font=FONT_BOLD, bg=PANEL).pack(side="left")
 
-        ts_str = time.strftime("%d.%m.%Y", time.localtime(exp.display_date()))
+        ts_str = time.strftime("%Y-%m-%d", time.localtime(exp.display_date()))
         _lbl(
             left,
             f"{name(exp.payer_key)} paid  ·  {ts_str}",
@@ -3887,7 +3874,7 @@ class App(tk.Tk):
         left = tk.Frame(row, bg=BG)
         left.pack(side="left", fill="x", expand=True)
 
-        ts_str = time.strftime("%d.%m.%Y", time.localtime(s.display_date()))
+        ts_str = time.strftime("%Y-%m-%d", time.localtime(s.display_date()))
         _lbl(
             left,
             f"↔  {name(s.from_key)} paid {name(s.to_key)}  ·  {ts_str}",

@@ -8,6 +8,7 @@ import pytest
 
 from gui import (
     ChartsWindow,
+    DatePickerFrame,
     ExpenseDialog,
     ExportDialog,
     GroupSelectDialog,
@@ -1219,3 +1220,15 @@ def test_connect_dialog_shows_own_address_and_result(root):
     assert "192.168.1.7:8001" in texts[0]
     assert "Failed: nobody answered" in texts[1]
     assert "Connected." in texts[2]
+
+
+def test_date_picker_uses_iso_order(root):
+    import datetime
+
+    ts = int(datetime.datetime(2026, 3, 7).timestamp())
+    picker = DatePickerFrame(root, initial_ts=ts)
+    boxes = list(_widgets(picker, tk.Spinbox))
+    assert [b.get() for b in boxes] == ["2026", "03", "07"]
+    assert picker.get_date() == ts
+    boxes[1].invoke("buttonup")
+    assert boxes[1].get() == "04"
