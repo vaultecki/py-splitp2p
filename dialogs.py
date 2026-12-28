@@ -1,4 +1,4 @@
-# Copyright [2025] [ecki]
+# Copyright 2025 ecki
 # SPDX-License-Identifier: Apache-2.0
 
 """Dialogs for groups, invitations, expenses, payments and comments."""
@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 import views
 from attachments import EXTENSIONS, AttachmentError, FileStore
 from currency import (
+    ATTRIBUTION,
+    ATTRIBUTION_URL,
     CURRENCIES,
     DECIMALS,
     convert,
@@ -74,6 +76,7 @@ from widgets import (
     entry,
     ghost,
     lbl,
+    link,
     open_external,
     px,
     scroll_area,
@@ -669,6 +672,7 @@ class AmountInput(tk.Frame):
         entry(row, self.amount, width=14).pack(side="left")
         combobox(row, self.currency, CURRENCIES, width=8).pack(side="left", padx=6)
         self._foreign = tk.Frame(self, bg=BG)
+        link(self._foreign, ATTRIBUTION, ATTRIBUTION_URL).pack(side="bottom", anchor="w")
         self._rate_label = lbl(self._foreign, "", fg=FG_DIM, font=FONT_SMALL)
         self._rate_label.pack(side="left")
         entry(self._foreign, self.rate, width=12, bd=4).pack(side="left", padx=4)

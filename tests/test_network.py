@@ -1,3 +1,6 @@
+# Copyright 2025 ecki
+# SPDX-License-Identifier: Apache-2.0
+
 """The network node, mostly with real nodes on the loopback interface (no mDNS,
 nothing leaves the machine)."""
 

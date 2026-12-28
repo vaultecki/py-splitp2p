@@ -179,3 +179,16 @@ Outsiders can't look the group up. Note that this
   instead.
 - Camera QR scanning depends on `opencv-python`; without it the "Scan camera"
   button is hidden, and invitations are pasted as text.
+
+---
+
+## License
+
+[Apache License 2.0](LICENSE)
+
+Exchange rates: [Rates By Exchange Rate API](https://www.exchangerate-api.com).
+Their free service requires this link wherever the rates are used.
+
+The dependencies have licenses of their own. Two matter if the app is ever
+distributed as a ready-made package: `fpdf2` is under LGPL-3.0, and
+`opencv-python` contains FFmpeg and Qt 5 (LGPL).

@@ -1,3 +1,6 @@
+# Copyright 2025 ecki
+# SPDX-License-Identifier: Apache-2.0
+
 """The real application with a real database, only without network and rates."""
 
 import csv
@@ -17,6 +20,7 @@ import gui
 import network as net
 import reports
 import sync
+import widgets
 from invite import Invite
 from records import (
     SPLIT_AMOUNTS,
@@ -279,6 +283,23 @@ def test_foreign_currency(app, group):
 
     use_dialog(app, lambda: app.edit_entry(_only(app)), back)
     assert (_only(app).content.amount, _only(app).content.original) == (1000, None)
+
+
+def test_rates_name_their_source(app, group, monkeypatch):
+    opened: list[str] = []
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    assert currency.ATTRIBUTION in texts(app)
+    label = widgets.link(app, currency.ATTRIBUTION, currency.ATTRIBUTION_URL)
+    label.pack()
+    app.update()
+    label.event_generate("<Button-1>")
+    assert opened == [currency.ATTRIBUTION_URL]
+    use_dialog(app, app._add_expense, lambda d: _shows_source(d))
+
+
+def _shows_source(dialog):
+    dialog.amount.currency.set("USD")
+    assert currency.ATTRIBUTION in texts(dialog)
 
 
 def test_currency_without_rate_can_be_entered_by_hand(app, group, boxes):

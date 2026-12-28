@@ -1,3 +1,6 @@
+# Copyright 2025 ecki
+# SPDX-License-Identifier: Apache-2.0
+
 """What is accepted from other devices. The valid cases are in test_vectors.py."""
 
 import random

@@ -1,3 +1,6 @@
+# Copyright 2025 ecki
+# SPDX-License-Identifier: Apache-2.0
+
 """
 The real application with the real network and real exchange rates, syncing
 with a second device in the same process. This finds what only shows when

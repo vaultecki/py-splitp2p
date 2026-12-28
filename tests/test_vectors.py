@@ -1,3 +1,6 @@
+# Copyright 2025 ecki
+# SPDX-License-Identifier: Apache-2.0
+
 """The reference values of the Rust version (docs/test-vectors.json there).
 
 Never change the file to make a test pass: it defines the format.
