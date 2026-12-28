@@ -7,10 +7,10 @@ from dataclasses import replace
 
 import pytest
 
-from crypto import generate_private_key
-from invite import Invite
-from records import MEMBER_ID, Attachment, Comment, Settlement
-from storage import (
+from splitp2p.crypto import generate_private_key
+from splitp2p.invite import Invite
+from splitp2p.records import MEMBER_ID, Attachment, Comment, Settlement
+from splitp2p.storage import (
     AlreadyRunningError,
     ForeignDatabaseError,
     Outcome,
@@ -333,3 +333,49 @@ def test_two_threads_can_write(store, group, anna, ben):
 
 def test_profile_of_another_key_can_not_sign(store, group):
     assert not store.can_sign(generate_private_key())
+
+
+class _CheckingLock:
+    """Compares memory and database whenever other threads may get in."""
+
+    def __init__(self, store):
+        self._store, self._lock, self._depth = store, store.lock, 0
+        self.releases = 0
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._depth += 1
+
+    def __exit__(self, *_):
+        if self._depth == 1:
+            self.releases += 1
+            self._check()
+        self._depth -= 1
+        self._lock.release()
+
+    def _check(self):
+        db, groups = self._store._db, self._store._groups
+        row = db.execute("SELECT public_key, name FROM profile").fetchone()
+        assert row == self._store._profile
+        names = dict(db.execute("SELECT group_id, name FROM groups"))
+        assert names == {id_: g.info.name for id_, g in groups.items()}
+        stored = set(db.execute("SELECT group_id, author, id, rev FROM records"))
+        assert stored == {
+            (r.group, *r.key, r.rev) for g in groups.values() for r in g.state.records()
+        }
+
+
+def test_other_threads_never_see_memory_behind_the_database(store, group, anna, ben):
+    lock = store.lock = _CheckingLock(store)
+    store.set_profile(anna.key, "Anna B.")
+    store.rename_member(group, anna.key, "Anna B.")
+    second = store.create_group(anna.key, "Flat", "EUR")
+    store.rename_group(second, "House")
+    record = store.create(group, anna.key, expense(anna))
+    store.change(group, anna.key, record.key, expense(anna, title="New"))
+    comment = store.add_comment(group, anna.key, record.key, "Hi")
+    store.change_comment(group, anna.key, comment.key, "Hello")
+    store.delete(group, anna.key, record.key)
+    store.receive(group, [ben.sign(store, group, expense(ben)).to_envelope()])
+    store.delete_group(second)
+    assert lock.releases > 10

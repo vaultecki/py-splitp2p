@@ -28,8 +28,8 @@ from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from crypto import CryptoError, sign_member_proof, verify_member_proof
-from messages import (
+from splitp2p.crypto import CryptoError, sign_member_proof, verify_member_proof
+from splitp2p.messages import (
     MAX_BLOB_PIECE,
     Blob,
     GetBlob,
@@ -47,15 +47,15 @@ from messages import (
     decode_response,
     encode_message,
 )
-from records import Attachment, Record, RecordKey, ValidationError, version_of
-from storage import Outcome, Store, StoreError, now_ms
-from wire import DecodeError
+from splitp2p.records import Attachment, Record, RecordKey, ValidationError, version_of
+from splitp2p.storage import Outcome, Store, StoreError, now_ms
+from splitp2p.wire import DecodeError
 
 if TYPE_CHECKING:
     from nacl.signing import SigningKey
 
-    from attachments import FileStore
-    from state import GroupState
+    from splitp2p.attachments import FileStore
+    from splitp2p.state import GroupState
 
 logger = logging.getLogger(__name__)
 

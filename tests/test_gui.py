@@ -16,15 +16,10 @@ import pytest
 import trio  # noqa: F401  # needs the real Path.home when it is imported
 from PIL import Image
 
-import currency
-import dialogs
-import gui
-import network as net
-import reports
-import sync
-import widgets
-from invite import Invite
-from records import (
+from splitp2p import currency, dialogs, gui, reports, sync, widgets
+from splitp2p import network as net
+from splitp2p.invite import Invite
+from splitp2p.records import (
     SPLIT_AMOUNTS,
     SPLIT_EQUAL,
     SPLIT_PERCENT,

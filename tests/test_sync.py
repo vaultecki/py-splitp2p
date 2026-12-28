@@ -8,13 +8,13 @@ from typing import Any
 
 import pytest
 
-import sync as sync_module
-from attachments import FileStore
-from crypto import generate_private_key, public_key, sha256
-from messages import GetBlob, GetSummary, Hello, NotFound, PushRecords, Summary
-from records import Attachment, Expense, Settlement, Share
-from storage import Store
-from sync import (
+from splitp2p import sync as sync_module
+from splitp2p.attachments import FileStore
+from splitp2p.crypto import generate_private_key, public_key, sha256
+from splitp2p.messages import GetBlob, GetSummary, Hello, NotFound, PushRecords, Summary
+from splitp2p.records import Attachment, Expense, Settlement, Share
+from splitp2p.storage import Store
+from splitp2p.sync import (
     Changed,
     Disconnect,
     FileReceived,
@@ -260,7 +260,7 @@ def test_wrong_proof_blocks_the_peer():
     b.sync._local = b"b"
     keys = a.store.info(group).keys
     a.sync.connected(0, b.peer)
-    from messages import encode_message
+    from splitp2p.messages import encode_message
 
     bad = Hello(bytes(32), b.me, bytes(64))
     assert a.sync.request(0, b.peer, keys.seal(b.peer, a.peer, encode_message(bad))) is None
@@ -269,7 +269,7 @@ def test_wrong_proof_blocks_the_peer():
 
 
 def _ask(device, sender, group, request, response_type=None):
-    from messages import decode_response, encode_message
+    from splitp2p.messages import decode_response, encode_message
 
     keys = device.store.info(group).keys
     data = keys.seal(sender, device.peer, encode_message(request))
@@ -283,7 +283,7 @@ def test_foreign_and_replayed_messages_get_no_answer():
     a, b = Device("a"), Device("b")
     group = _group(a, b)
     a.sync.connected(0, b.peer)
-    from messages import encode_message
+    from splitp2p.messages import encode_message
 
     keys = a.store.info(group).keys
     data = keys.seal(b.peer, a.peer, encode_message(GetSummary()))

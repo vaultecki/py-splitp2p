@@ -15,7 +15,7 @@ from collections.abc import Callable
 from tkinter import ttk
 from typing import Any
 
-import views
+from splitp2p import views
 
 # ---------------------------------------------------------------------------
 # Design-System

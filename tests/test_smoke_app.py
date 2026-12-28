@@ -24,10 +24,10 @@ import pytest
 # Needs the real Path.home at the time it is imported
 import trio  # noqa: F401
 
-import gui
-import network as net
-from attachments import FileStore
-from crypto import generate_private_key
+from splitp2p import gui
+from splitp2p import network as net
+from splitp2p.attachments import FileStore
+from splitp2p.crypto import generate_private_key
 from tests.helpers import Person, expense, new_store, texts, use_dialog
 
 pytestmark = pytest.mark.smoke

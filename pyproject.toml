@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splitp2p"
-version = "0.2.0"
+version = "0.2.1"
 description = "Decentralized, serverless expense splitting over libp2p — Tkinter prototype"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -34,30 +34,14 @@ dev = [
     "pre-commit>=3.5",
 ]
 
+[project.gui-scripts]
+splitp2p = "splitp2p.__main__:main"
+
 [tool.setuptools]
-py-modules = [
-    "attachments",
-    "config_manager",
-    "crypto",
-    "currency",
-    "dialogs",
-    "discovery",
-    "gui",
-    "invite",
-    "ledger",
-    "main",
-    "messages",
-    "network",
-    "records",
-    "relay",
-    "reports",
-    "state",
-    "storage",
-    "sync",
-    "views",
-    "widgets",
-    "wire",
-]
+packages = ["splitp2p"]
+
+[tool.setuptools.package-data]
+splitp2p = ["icon.png"]
 
 [tool.ruff]
 target-version = "py312"

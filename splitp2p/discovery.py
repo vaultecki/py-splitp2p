@@ -32,14 +32,14 @@ from typing import TYPE_CHECKING, Any, cast
 import multiaddr
 import trio
 
-from relay import usable_circuits
+from splitp2p.relay import usable_circuits
 
 if TYPE_CHECKING:
     from libp2p.abc import IHost
     from libp2p.peer.id import ID
     from libp2p.peer.peerinfo import PeerInfo
 
-    from relay import Relays
+    from splitp2p.relay import Relays
 
 logger = logging.getLogger(__name__)
 

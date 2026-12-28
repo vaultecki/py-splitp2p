@@ -40,7 +40,7 @@ anything. A QR code is all it takes to join.
 
 ## Installation
 
-**Flatpak (Linux, x86_64).** From version 0.3.0 on, the
+**Flatpak (Linux, x86_64).** From version 0.2.1 on, the
 [releases](https://github.com/vaultecki/py-splitp2p/releases) contain a `.flatpak`
 file:
 
@@ -59,7 +59,7 @@ git clone https://github.com/vaultecki/py-splitp2p.git
 cd py-splitp2p
 python -m venv venv && source venv/bin/activate
 pip install -e .
-python main.py
+splitp2p
 ```
 
 On Windows, tkinter comes with Python, and the environment is activated with

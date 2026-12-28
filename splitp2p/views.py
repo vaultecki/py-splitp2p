@@ -10,9 +10,9 @@ import datetime
 from collections import Counter
 from dataclasses import dataclass, field
 
-from ledger import Balances, Transfer, compute_balances, suggest_settlements
-from records import CATEGORIES, Comment, Expense, Record, RecordKey, Settlement
-from storage import GroupInfo, Store
+from splitp2p.ledger import Balances, Transfer, compute_balances, suggest_settlements
+from splitp2p.records import CATEGORIES, Comment, Expense, Record, RecordKey, Settlement
+from splitp2p.storage import GroupInfo, Store
 
 _EPOCH = datetime.date(1970, 1, 1)
 

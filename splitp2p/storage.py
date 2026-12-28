@@ -9,8 +9,9 @@ computed from it; expenses, payments and comments have no tables of their own.
 The tables are the same as in the Rust version.
 
 Every write compares and stores in one transaction. The state in memory follows
-only after the commit, so a failure changes neither. A Store may be used from
-several threads; a second process is refused.
+only after the commit, so a failure changes neither, but under the same lock, so
+no thread sees the one without the other. A Store may be used from several
+threads; a second process is refused.
 """
 
 from __future__ import annotations
@@ -25,13 +26,14 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from crypto import GroupKeys, generate_group_secret, public_key, sha256
-from currency import DECIMALS
-from invite import Invite
-from records import (
+from splitp2p.crypto import GroupKeys, generate_group_secret, public_key, sha256
+from splitp2p.currency import DECIMALS
+from splitp2p.invite import Invite
+from splitp2p.records import (
     COMMENT,
     KINDS,
     MAX_NAME,
@@ -51,7 +53,7 @@ from records import (
     sign_record,
     validate,
 )
-from state import GroupState
+from splitp2p.state import GroupState
 
 if TYPE_CHECKING:
     from nacl.signing import SigningKey
@@ -251,15 +253,19 @@ class Store:
                 self._lock_file.close()
 
     @contextlib.contextmanager
-    def _transaction(self) -> Iterator[None]:
+    def _transaction(self) -> Iterator[list[Callable[[], None]]]:
+        """Yields a list for the changes in memory that follow the commit."""
         with self.lock:
+            after_commit: list[Callable[[], None]] = []
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                yield
+                yield after_commit
                 self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
+            for change in after_commit:
+                change()
 
     # ------------------------------------------------------------------
     # Loading
@@ -408,7 +414,7 @@ class Store:
         staged: dict[RecordKey, Record] = {}
         results = []
         added = 0
-        with self._transaction():
+        with self._transaction() as after_commit:
             group = self._group(group_id)
             for item in checked:
                 outcome = Outcome.REJECTED
@@ -416,9 +422,7 @@ class Store:
                     outcome = self._merge(group, staged, item, added)
                     added += outcome is Outcome.NEW
                 results.append((outcome, item))
-        with self.lock:
-            for record in staged.values():
-                group.state.insert(record)
+            after_commit += [partial(group.state.insert, record) for record in staged.values()]
         return results
 
     def wants(self, group_id: bytes, key: RecordKey, rev: int, hash8: bytes) -> bool:
@@ -445,8 +449,8 @@ class Store:
         content: Content | None,
         rev: int = 1,
     ) -> Record:
-        """Signs and stores; must run inside a transaction. The caller inserts
-        the result into the state."""
+        """Signs and stores; must run inside a transaction. The caller has the
+        result inserted into the state after the commit."""
         if not self.can_sign(key):
             raise StoreError("The signing key does not belong to this profile.")
         now = now_ms()
@@ -479,19 +483,21 @@ class Store:
         cents of a split.
         """
         id_ = record_id or secrets.token_bytes(16)
-        with self._transaction():
+        with self._transaction() as after_commit:
             group = self._group(group_id)
             if group.state.get((public_key(key), id_)):
                 raise StoreError("There already is an entry with this id.")
             record = self._write_own(group, key, id_, None, content)
-        return self._inserted(group, record)
+            after_commit.append(partial(group.state.insert, record))
+        return record
 
     def add_comment(self, group_id: bytes, key: SigningKey, target: RecordKey, text: str) -> Record:
-        with self._transaction():
+        with self._transaction() as after_commit:
             group = self._group(group_id)
             comment = Comment(*target, text, group.state.next_comment_order(target))
             record = self._write_own(group, key, secrets.token_bytes(16), None, comment)
-        return self._inserted(group, record)
+            after_commit.append(partial(group.state.insert, record))
+        return record
 
     def _change(
         self,
@@ -500,7 +506,7 @@ class Store:
         record_key: RecordKey,
         new_content: Callable[[Record], Content | None],
     ) -> Record:
-        with self._transaction():
+        with self._transaction() as after_commit:
             group = self._group(group_id)
             if record_key[0] != public_key(key):
                 raise StoreError("Only the person who created an entry can change it.")
@@ -511,7 +517,8 @@ class Store:
             if content is not None and KINDS[type(content)] != old.kind:
                 raise StoreError("An entry can't change its kind.")
             record = self._write_own(group, key, old.id, old, content)
-        return self._inserted(group, record)
+            after_commit.append(partial(group.state.insert, record))
+        return record
 
     def change(
         self,
@@ -537,11 +544,6 @@ class Store:
         """The entry stays as an empty, deleted one, so that others learn of it."""
         return self._change(group_id, key, record_key, lambda old: None)
 
-    def _inserted(self, group: _Group, record: Record) -> Record:
-        with self.lock:
-            group.state.insert(record)
-        return record
-
     def _own_member_record(self, group: _Group, key: SigningKey, name: str) -> Record:
         record_key = (public_key(key), MEMBER_ID)
         old = group.state.get(record_key)
@@ -551,10 +553,11 @@ class Store:
 
     def rename_member(self, group_id: bytes, key: SigningKey, name: str) -> Record:
         """Changes the own name in this group only."""
-        with self._transaction():
+        with self._transaction() as after_commit:
             group = self._group(group_id)
             record = self._own_member_record(group, key, name)
-        return self._inserted(group, record)
+            after_commit.append(partial(group.state.insert, record))
+        return record
 
     # ------------------------------------------------------------------
     # Profile
@@ -576,12 +579,13 @@ class Store:
         name = clean(name)
         if not is_line(name, MAX_NAME):
             raise StoreError(f"The name must have 1 to {MAX_NAME} characters.")
-        with self._transaction():
-            self._db.execute(
-                "INSERT OR REPLACE INTO profile (id, public_key, name) VALUES (0, ?, ?)",
-                (public_key(key), name),
-            )
-        self._profile = (public_key(key), name)
+        with self.lock:
+            with self._transaction():
+                self._db.execute(
+                    "INSERT OR REPLACE INTO profile (id, public_key, name) VALUES (0, ?, ?)",
+                    (public_key(key), name),
+                )
+            self._profile = (public_key(key), name)
 
     # ------------------------------------------------------------------
     # Groups
@@ -617,24 +621,24 @@ class Store:
                 f"This version does not know the currency {invite.currency}. Please update the app."
             )
         group_id = invite.keys.id
-        if self.has_group(group_id):
-            return group_id
-        if self._profile is None:
-            raise StoreError("Please enter your name first.")
-        with self._transaction():
-            now = now_ms()
-            # A conflict means that the row is damaged: repair it
-            self._db.execute(
-                "INSERT INTO groups (group_id, secret, currency, name, created_at)"
-                " VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE"
-                " SET secret = excluded.secret, currency = excluded.currency",
-                (group_id, invite.secret, invite.currency, invite.name, now),
-            )
-            group = self._load_group(group_id, invite.secret, invite.currency, invite.name, now)
-            assert group is not None
-            if not group.state.get((public_key(key), MEMBER_ID)):
-                group.state.insert(self._own_member_record(group, key, self._profile[1]))
         with self.lock:
+            if self.has_group(group_id):
+                return group_id
+            if self._profile is None:
+                raise StoreError("Please enter your name first.")
+            with self._transaction():
+                now = now_ms()
+                # A conflict means that the row is damaged: repair it
+                self._db.execute(
+                    "INSERT INTO groups (group_id, secret, currency, name, created_at)"
+                    " VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE"
+                    " SET secret = excluded.secret, currency = excluded.currency",
+                    (group_id, invite.secret, invite.currency, invite.name, now),
+                )
+                group = self._load_group(group_id, invite.secret, invite.currency, invite.name, now)
+                assert group is not None
+                if not group.state.get((public_key(key), MEMBER_ID)):
+                    group.state.insert(self._own_member_record(group, key, self._profile[1]))
             self._groups[group_id] = group
         return group_id
 
@@ -651,22 +655,23 @@ class Store:
 
     def rename_group(self, group_id: bytes, name: str) -> None:
         """Only local, other members do not see this name."""
-        info = self.info(group_id)
-        name = Invite.new(info.keys.secret, info.currency, name).name  # same rules
-        with self._transaction():
-            self._db.execute("UPDATE groups SET name = ? WHERE group_id = ?", (name, group_id))
         with self.lock:
-            self._group(group_id).info = replace(info, name=name)
+            group = self._group(group_id)
+            info = group.info
+            name = Invite.new(info.keys.secret, info.currency, name).name  # same rules
+            with self._transaction():
+                self._db.execute("UPDATE groups SET name = ? WHERE group_id = ?", (name, group_id))
+            group.info = replace(info, name=name)
 
     def delete_group(self, group_id: bytes) -> set[bytes]:
         """
         Forgets the group on this device; others do not notice. Returns the
         hashes of files that no group needs any more.
         """
-        with self._transaction():
-            unused = set(self._group(group_id).state.attachments())
-            self._db.execute("DELETE FROM groups WHERE group_id = ?", (group_id,))
         with self.lock:
+            with self._transaction():
+                unused = set(self._group(group_id).state.attachments())
+                self._db.execute("DELETE FROM groups WHERE group_id = ?", (group_id,))
             del self._groups[group_id]
             unused = self._unused(unused)
             # secure_delete has zeroed the pages; the log still has old ones

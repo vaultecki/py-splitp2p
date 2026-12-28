@@ -21,8 +21,8 @@ import unicodedata
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from crypto import public_key, sha256, sign_payload, verify_payload
-from wire import DecodeError, Reader, decode, encode
+from splitp2p.crypto import public_key, sha256, sign_payload, verify_payload
+from splitp2p.wire import DecodeError, Reader, decode, encode
 
 if TYPE_CHECKING:
     from nacl.signing import SigningKey

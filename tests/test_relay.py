@@ -9,8 +9,8 @@ import pytest
 from libp2p.crypto.ed25519 import create_new_key_pair
 from libp2p.peer.id import ID
 
-import relay
-from discovery import dialable
+from splitp2p import relay
+from splitp2p.discovery import dialable
 
 RELAY = ID.from_pubkey(create_new_key_pair().public_key)
 OTHER = ID.from_pubkey(create_new_key_pair().public_key)

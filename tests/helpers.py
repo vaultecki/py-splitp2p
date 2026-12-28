@@ -6,9 +6,9 @@
 from collections.abc import Callable
 from typing import Any
 
-from crypto import generate_private_key, public_key
-from records import SPLIT_AMOUNTS, Expense, Member, Record, Share, sign_record
-from storage import Store
+from splitp2p.crypto import generate_private_key, public_key
+from splitp2p.records import SPLIT_AMOUNTS, Expense, Member, Record, Share, sign_record
+from splitp2p.storage import Store
 
 
 class Person:

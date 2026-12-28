@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
-import currency
-from storage import Store
+from splitp2p import currency
+from splitp2p.storage import Store
 
 
 @pytest.mark.parametrize(
@@ -82,7 +82,7 @@ def test_rates_keep_their_precision():
     small = currency.exchange_rate("VND", "EUR", {"VND": "30123.45"})
     assert small
     assert abs(Decimal(small) * Decimal("30123.45") - 1) < Decimal("1e-8")
-    from records import is_rate
+    from splitp2p.records import is_rate
 
     for rate in ("1.25", "30123.45", "0.00001", "89500"):
         result = currency.exchange_rate("USD", "EUR", {"USD": rate})

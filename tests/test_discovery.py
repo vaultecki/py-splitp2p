@@ -11,8 +11,8 @@ from libp2p.crypto.secp256k1 import create_new_key_pair
 from libp2p.peer.id import ID
 from libp2p.peer.peerinfo import PeerInfo
 
-import discovery
-from crypto import GroupKeys
+from splitp2p import discovery
+from splitp2p.crypto import GroupKeys
 
 
 def make_id() -> ID:

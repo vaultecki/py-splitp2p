@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 
-import messages as m
-from crypto import GroupKeys, private_key_from_bytes, public_key, sha256, sign_member_proof
-from invite import Invite
-from ledger import compute_balances, split
-from records import (
+from splitp2p import messages as m
+from splitp2p.crypto import GroupKeys, private_key_from_bytes, public_key, sha256, sign_member_proof
+from splitp2p.invite import Invite
+from splitp2p.ledger import compute_balances, split
+from splitp2p.records import (
     COMMENT,
     MEMBER_ID,
     SPLIT_EQUAL,
@@ -27,8 +27,8 @@ from records import (
     sign_record,
     validate,
 )
-from state import digest
-from wire import encode
+from splitp2p.state import digest
+from splitp2p.wire import encode
 
 V = json.loads((Path(__file__).parent / "data" / "test-vectors.json").read_text())
 h = bytes.fromhex

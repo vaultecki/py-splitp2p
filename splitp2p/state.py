@@ -11,8 +11,17 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
 
-from crypto import sha256
-from records import MAX_ORDER, Attachment, Comment, Expense, Member, Record, RecordKey, Settlement
+from splitp2p.crypto import sha256
+from splitp2p.records import (
+    MAX_ORDER,
+    Attachment,
+    Comment,
+    Expense,
+    Member,
+    Record,
+    RecordKey,
+    Settlement,
+)
 
 
 def digest(records: Iterable[Record]) -> bytes:

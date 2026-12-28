@@ -21,7 +21,7 @@ only one machine is available — see "Single-machine variant" at the bottom).
       with the code from A. It asks before joining.
 - [ ] Both devices: the status changes from "offline" to "searching" or
       "1 device" within a few seconds. If it stays offline, check
-      `splitp2p.log` before going further.
+      `~/.local/share/SplitP2P/splitp2p.log` before going further.
 - [ ] Both devices: the other person's name is in the member list, with a
       green dot while connected.
 - [ ] With data of an older version: the app says that it starts a new
@@ -126,8 +126,8 @@ If a second physical device isn't available, run two instances on one
 machine with separate config homes:
 
 ```bash
-HOME=/tmp/splitp2p-a python main.py
-HOME=/tmp/splitp2p-b python main.py   # in a second terminal
+HOME=/tmp/splitp2p-a python -m splitp2p
+HOME=/tmp/splitp2p-b python -m splitp2p   # in a second terminal
 ```
 
 Both find each other via mDNS; each has a random port of its own. This is weaker

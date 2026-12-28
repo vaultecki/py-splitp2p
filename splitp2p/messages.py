@@ -14,8 +14,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from records import RecordKey
-from wire import DecodeError, Reader, decode, encode
+from splitp2p.records import RecordKey
+from splitp2p.wire import DecodeError, Reader, decode, encode
 
 MAX_BLOB_PIECE = 256 * 1024
 Entry = tuple[bytes, int, bytes]  # id, revision, first 8 bytes of the payload hash
