@@ -14,9 +14,16 @@ import time
 import tkinter as tk
 import tkinter.filedialog as fd
 import tkinter.messagebox as mb
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from tkinter import ttk
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
+
+if TYPE_CHECKING:
+    from nacl.signing import SigningKey
+
+    from network import P2PNetwork
 
 # ---------------------------------------------------------------------------
 # Design-System
@@ -110,7 +117,7 @@ class DatePickerFrame(tk.Frame):
     """
     Compact date picker with spinboxes for day/month/year.
     get_date() -> Unix timestamp of selected day at 00:00 local time
-    set_date(ts) setzt das Datum aus einem Unix-Timestamp.
+    set_date(ts) sets the date from a Unix timestamp.
     """
 
     def __init__(self, parent, initial_ts: int = 0, **kw):
@@ -328,7 +335,11 @@ class GroupSelectDialog(tk.Toplevel):
         dlg = NewGroupDialog(self)
         if not dlg.result:
             return
-        self.groups[dlg.result["group_name"]] = {
+        name = _unique_group_name(
+            self.groups, dlg.result["group_name"], dlg.result.get("group_topic", "")
+        )
+        dlg.result["group_name"] = name
+        self.groups[name] = {
             "key": dlg.result["group_key"].hex(),
             "topic": dlg.result.get("group_topic", ""),
             "currency": dlg.result["group_currency"],
@@ -342,13 +353,14 @@ class GroupSelectDialog(tk.Toplevel):
         if not dlg.result:
             return
         r = dlg.result
-        self.groups[r["name"]] = {
+        name = _unique_group_name(self.groups, r["name"], r["topic"])
+        self.groups[name] = {
             "key": r["key"],
             "topic": r["topic"],
             "currency": r["currency"],
         }
         self.result = {
-            "group_name": r["name"],
+            "group_name": name,
             "group_key": bytes.fromhex(r["key"]),
             "group_topic": r["topic"],
             "group_currency": r["currency"],
@@ -359,7 +371,7 @@ class GroupSelectDialog(tk.Toplevel):
         name = self._selected.get()
         if name and mb.askyesno(
             "Remove",
-            f"Gruppe '{name}' aus der Liste entfernen?\n(Daten bleiben erhalten)",
+            f"Remove group '{name}' from the list?\n(Its data is kept)",
             parent=self,
         ):
             self.groups.pop(name, None)
@@ -373,10 +385,19 @@ class GroupSelectDialog(tk.Toplevel):
             return
         info = self.groups[name]
         key_hex = info.get("key", "")
+        if len(key_hex) != 64 or not info.get("topic"):
+            mb.showerror(
+                "Error",
+                f"Group '{name}' was created by an old version and has no group key, "
+                "so it can't be opened.\nPlease create a new group, or import the QR code "
+                "of the current one.",
+                parent=self,
+            )
+            return
         self.result = {
             "group_name": name,
-            "group_key": bytes.fromhex(key_hex) if key_hex else b"",
-            "group_topic": info.get("topic", ""),
+            "group_key": bytes.fromhex(key_hex),
+            "group_topic": info["topic"],
             "group_currency": info.get("currency", "EUR"),
         }
         self.destroy()
@@ -438,7 +459,7 @@ def _open_ext(path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# QR-Code Dialoge: Anzeigen + Importieren
+# QR code dialogs: show + import
 # ---------------------------------------------------------------------------
 
 # QR payload format (JSON, base64-encoded, v3 — see _encode_group_qr):
@@ -481,39 +502,57 @@ def _encode_group_qr(name: str, group_key: bytes, topic: str, currency: str) -> 
     return base64.b64encode(payload.encode()).decode()
 
 
+def _unique_group_name(groups: dict, name: str, topic: str) -> str:
+    """
+    The name under which a group is stored in the config. Groups are the same
+    if their topic is; another group with that name must not be overwritten,
+    since its key would be lost.
+    """
+    for existing, info in groups.items():
+        if topic and info.get("topic") == topic:
+            return existing
+    unique, n = name, 2
+    while unique in groups:
+        unique = f"{name} ({n})"
+        n += 1
+    return unique
+
+
 def _decode_group_qr(data: str) -> dict:
     """Decodes QR string. Raises ValueError for invalid data."""
     import json as _json
 
     try:
-        # Versuche zuerst base64
+        # Try base64 first
         decoded = base64.b64decode(data.strip()).decode()
     except Exception:
-        # Fallback: direkt als JSON
+        # Fallback: plain JSON
         decoded = data.strip()
     result = _json.loads(decoded)
     if result.get("v") != 3:
-        raise ValueError(f"Unbekannte QR-Version: {result.get('v')}")
+        raise ValueError(f"Unknown QR version: {result.get('v')}")
     for key in ("name", "key", "topic", "currency"):
         if key not in result:
-            raise ValueError(f"Feld '{key}' fehlt im QR-Code")
-    # Group key validieren (32 Bytes = 64 Hex-Zeichen)
-    bytes.fromhex(result["key"])
+            raise ValueError(f"Field '{key}' is missing in the QR code")
+        if not isinstance(result[key], str) or not result[key].strip():
+            raise ValueError(f"Field '{key}' is invalid in the QR code")
+    if len(bytes.fromhex(result["key"])) != 32:
+        raise ValueError("The group key must be 32 bytes long")
     return result
 
 
 class QRShowDialog(tk.Toplevel):
     """
-    Zeigt den Gruppen-QR-Code an.
+    Shows the group QR code.
 
-    Bevorzugt 'qrcode'-Library fuer ein echtes QR-Bild.
-    Fallback: base64-String zum manuellen Kopieren.
-    Zweiter Fallback: ASCII-QR im Textfeld.
+    Prefers the 'qrcode' library for a real QR image.
+    Fallback: base64 string to copy by hand.
+    Second fallback: ASCII QR in the text field.
     """
 
     def __init__(self, parent, group_name: str, group_key: bytes, topic: str, currency: str):
         super().__init__(parent)
-        self.title(f"QR-Code - {group_name}")
+        self.title(f"QR code - {group_name}")
         self.configure(bg=BG)
         self.resizable(False, False)
         self.grab_set()
@@ -536,10 +575,10 @@ class QRShowDialog(tk.Toplevel):
         frm = tk.Frame(self, bg=BG, padx=28)
         frm.pack()
 
-        # Versuche QR-Bild zu rendern
+        # Try to render a QR image
         qr_shown = False
 
-        # Versuch 1: qrcode + Pillow -> tkinter PhotoImage
+        # Attempt 1: qrcode + Pillow -> tkinter PhotoImage
         try:
             import qrcode
             from PIL import Image, ImageTk
@@ -599,7 +638,7 @@ class QRShowDialog(tk.Toplevel):
                 pass
 
         if not qr_shown:
-            # Kein qrcode installiert -> Hinweis
+            # qrcode not installed -> show a hint
             _lbl(
                 frm,
                 "pip install qrcode[pil]\nfor QR image display",
@@ -609,7 +648,7 @@ class QRShowDialog(tk.Toplevel):
                 justify="center",
             ).pack(pady=8)
 
-        # Immer: kopierbarer String als Fallback
+        # Always: copyable string as fallback
         _lbl(frm, "JOIN CODE (copy & share)", fg=FG_DIM, font=FONT_SMALL, bg=BG).pack(
             anchor="w", pady=(8, 2)
         )
@@ -638,17 +677,17 @@ class QRShowDialog(tk.Toplevel):
 
 class QRImportDialog(tk.Toplevel):
     """
-    QR-Code einer bestehenden Gruppe importieren.
+    Import the QR code of an existing group.
 
-    Drei Eingabewege:
-      1. Base64-String einfuegen (immer verfuegbar)
-      2. Kamerascan via OpenCV (falls cv2 installiert)
-      3. Bild-Datei auswaehlen und mit cv2/zxing dekodieren
+    Three ways to enter it:
+      1. Paste the base64 string (always available)
+      2. Camera scan via OpenCV (if cv2 is installed)
+      3. Choose an image file and decode it with cv2
     """
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.title("Gruppe per QR-Code beitreten")
+        self.title("Join group via QR code")
         self.configure(bg=BG)
         self.resizable(False, False)
         self.grab_set()
@@ -688,24 +727,24 @@ class QRImportDialog(tk.Toplevel):
         btn_row = tk.Frame(self, bg=BG, padx=28, pady=12)
         btn_row.pack(fill="x")
 
-        # Kamera-Scan (nur wenn cv2 verfuegbar)
+        # Camera scan (only if cv2 is available)
         if importlib.util.find_spec("cv2") is not None:
             _ghost(btn_row, "📷 Scan camera", self._scan_camera).pack(side="left", padx=(0, 8))
 
-        # Bilddatei
+        # Image file
         _ghost(btn_row, "🖼 Choose image", self._scan_file).pack(side="left", padx=(0, 8))
         _ghost(btn_row, "Cancel", self.destroy).pack(side="right", padx=(6, 0))
-        _btn(btn_row, "Importieren", self._import_text).pack(side="right")
+        _btn(btn_row, "Import", self._import_text).pack(side="right")
 
     def _set_status(self, msg: str, color: str = FG_MUTED):
         self._status.configure(text=msg, fg=color)
         self.update_idletasks()
 
     def _try_decode(self, data: str) -> bool:
-        """Dekodiert und validiert den QR-Payload. Gibt True bei Erfolg zurueck."""
+        """Decodes and validates the QR payload. Returns True on success."""
         try:
             result = _decode_group_qr(data.strip())
-            self._set_status(f"✓ Gruppe erkannt: {result['name']} ({result['currency']})", GREEN)
+            self._set_status(f"✓ Group found: {result['name']} ({result['currency']})", GREEN)
             self.result = result
             self.after(600, self.destroy)
             return True
@@ -721,7 +760,7 @@ class QRImportDialog(tk.Toplevel):
         self._try_decode(data)
 
     def _scan_camera(self):
-        """OpenCV-Kamerascan in einem separaten Thread."""
+        """OpenCV camera scan in a separate thread."""
         import threading
 
         self._set_status("Opening camera...", AMBER)
@@ -749,24 +788,24 @@ class QRImportDialog(tk.Toplevel):
                 data, _, _ = detector.detectAndDecode(frame)
                 if data:
                     cap.release()
-                    self.after(0, lambda d=data: self._try_decode(d))
+                    self.after(0, partial(self._try_decode, data))
                     return
-                cv2.imshow("QR-Code scannen (ESC = Abbrechen)", frame)
+                cv2.imshow("Scan QR code (ESC = cancel)", frame)
                 if cv2.waitKey(1) & 0xFF == 27:  # ESC
                     break
             cap.release()
             cv2.destroyAllWindows()
             self.after(0, lambda: self._set_status("Scan cancelled.", FG_DIM))
         except Exception as e:
-            self.after(0, lambda e=e: self._set_status(f"Camera error: {e}", RED))
+            self.after(0, partial(self._set_status, f"Camera error: {e}", RED))
 
     def _scan_file(self):
-        """QR-Code aus Bilddatei lesen."""
+        """Reads a QR code from an image file."""
         path = fd.askopenfilename(
-            title="QR-Code-Bild waehlen",
+            title="Choose QR code image",
             filetypes=[
-                ("Bilder", "*.png *.jpg *.jpeg *.gif *.webp *.bmp"),
-                ("Alle Dateien", "*.*"),
+                ("Images", "*.png *.jpg *.jpeg *.gif *.webp *.bmp"),
+                ("All files", "*.*"),
             ],
             parent=self,
         )
@@ -801,7 +840,7 @@ class QRImportDialog(tk.Toplevel):
 class StorageSetupDialog(tk.Toplevel):
     def __init__(self, parent, defaults: dict):
         super().__init__(parent)
-        self.title("Speicherort einrichten")
+        self.title("Set up storage location")
         self.configure(bg=BG)
         self.resizable(False, False)
         self.grab_set()
@@ -843,10 +882,10 @@ class StorageSetupDialog(tk.Toplevel):
 
             def pick(v=var, d=is_dir):
                 p = (
-                    fd.askdirectory(title="Ordner", parent=self)
+                    fd.askdirectory(title="Folder", parent=self)
                     if d
                     else fd.asksaveasfilename(
-                        title="Datenbankdatei",
+                        title="Database file",
                         parent=self,
                         defaultextension=".db",
                         filetypes=[("SQLite", "*.db"), ("All", "*.*")],
@@ -892,7 +931,7 @@ class StorageSetupDialog(tk.Toplevel):
 class ExpenseDialog(tk.Toplevel):
     def __init__(self, parent, members, own_pubkey, group_currency, rates, expense=None):
         super().__init__(parent)
-        self.title("Ausgabe bearbeiten" if expense else "Neue Ausgabe")
+        self.title("Edit expense" if expense else "New expense")
         self.configure(bg=BG)
         self.resizable(False, False)
         self.grab_set()
@@ -900,7 +939,7 @@ class ExpenseDialog(tk.Toplevel):
         self.own_pubkey = own_pubkey
         self.group_currency = group_currency
         self.rates = rates
-        self.result = None
+        self.result: dict | None = None
         self._att_path: str | None = None
         self._att_data: bytes | None = None
         self._existing_att = getattr(expense, "attachment", None)
@@ -920,7 +959,7 @@ class ExpenseDialog(tk.Toplevel):
         frm = tk.Frame(self, bg=BG, padx=24, pady=12)
         frm.pack(fill="x")
 
-        # Beschreibung
+        # Description
         _lbl(frm, "DESCRIPTION", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
         self._desc = tk.StringVar(value=exp.description if exp else "")
         tk.Entry(
@@ -995,20 +1034,18 @@ class ExpenseDialog(tk.Toplevel):
         self._input_currency.trace_add("write", _update_preview)
         _update_preview()
 
-        # Datum
+        # Date
         _lbl(frm, "DATE", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
         initial_ts = (exp.expense_date or exp.timestamp) if exp else int(time.time())
         self._date_picker = DatePickerFrame(frm, initial_ts=initial_ts, bg=BG)
         self._date_picker.pack(anchor="w", pady=(2, 8))
 
-        # Kategorie
+        # Category
         _lbl(frm, "CATEGORY", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
-        self._category = tk.StringVar(
-            value=getattr(exp, "category", "Allgemein") if exp else "Allgemein"
-        )
+        self._category = tk.StringVar(value=getattr(exp, "category", "Other") if exp else "Other")
         _combobox(frm, self._category, EXPENSE_CATEGORIES, width=24).pack(anchor="w", pady=(2, 8))
 
-        # Bezahlt von
+        # Paid by
         _lbl(frm, "PAID BY", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
         self._payer_var = tk.StringVar()
         payer_names = [_u(m)[1] for m in self.members]
@@ -1023,7 +1060,7 @@ class ExpenseDialog(tk.Toplevel):
         self._payer_var.set(default_payer)
         _combobox(frm, self._payer_var, payer_names).pack(fill="x", pady=(2, 8))
 
-        # Aufteilung
+        # Split
         # When editing, infer the split from the existing amounts rather than
         # always resetting to "equal" — split mode itself isn't stored, only
         # the resulting per-debtor amounts, so "equal" (all shares within a
@@ -1078,7 +1115,7 @@ class ExpenseDialog(tk.Toplevel):
             self._percent_vars[_pk] = tk.StringVar(value="")
         self._update_splits()
 
-        # Anhang
+        # Attachment
         _div(frm).pack(fill="x", pady=8)
         _lbl(frm, "ATTACHMENT", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
         att_row = tk.Frame(frm, bg=BG)
@@ -1152,7 +1189,7 @@ class ExpenseDialog(tk.Toplevel):
                 )
                 e.pack(side="left", padx=6)
                 _lbl(row, "%", fg=FG_DIM, font=FONT_SMALL, bg=BG).pack(side="left")
-                # Live-Vorschau des absoluten Betrags
+                # Live preview of the absolute amount
                 preview = _lbl(row, "", fg=FG_DIM, font=FONT_SMALL, bg=BG)
                 preview.pack(side="left", padx=(4, 0))
 
@@ -1176,8 +1213,8 @@ class ExpenseDialog(tk.Toplevel):
         path = fd.askopenfilename(
             title="Choose attachment",
             filetypes=[
-                ("Bilder & PDFs", "*.jpg *.jpeg *.png *.gif *.webp *.pdf"),
-                ("Alle Dateien", "*.*"),
+                ("Images & PDFs", "*.jpg *.jpeg *.png *.gif *.webp *.pdf"),
+                ("All files", "*.*"),
             ],
             parent=self,
         )
@@ -1235,12 +1272,12 @@ class ExpenseDialog(tk.Toplevel):
             amount = raw_amount
 
         amount = to_minor(amount, self.group_currency)
-        if original_amount is not None:
+        if original_amount is not None and original_currency:
             original_amount = to_minor(original_amount, original_currency)
 
         payer = next((m for m in self.members if _u(m)[1] == self._payer_var.get()), None)
         if not payer:
-            mb.showerror("Error", "Zahler nicht gefunden.", parent=self)
+            mb.showerror("Error", "Payer not found.", parent=self)
             return
 
         selected = [m for m in self.members if self._member_vars[_u(m)[0]].get()]
@@ -1327,13 +1364,13 @@ class ExpenseDialog(tk.Toplevel):
 
 
 class SettlementDialog(tk.Toplevel):
-    """Dialog zum Erfassen einer Ausgleichszahlung."""
+    """Dialog to record a payment between members."""
 
     def __init__(
         self, parent, members, own_pubkey, group_currency, rates, prefill: dict | None = None
     ):
         super().__init__(parent)
-        self.title("Zahlung erfassen")
+        self.title("Record payment")
         self.configure(bg=BG)
         self.resizable(False, False)
         self.grab_set()
@@ -1341,7 +1378,7 @@ class SettlementDialog(tk.Toplevel):
         self.own_pubkey = own_pubkey
         self.group_currency = group_currency
         self.rates = rates
-        self.result = None
+        self.result: dict | None = None
         self._build(prefill or {})
         self.wait_window()
 
@@ -1353,7 +1390,7 @@ class SettlementDialog(tk.Toplevel):
         _lbl(self, "RECORD PAYMENT", fg=PURPLE, font=FONT_LARGE).pack(
             anchor="w", pady=(20, 2), **pad
         )
-        _lbl(self, "Wer hat wem wie viel gezahlt?", fg=FG_DIM, font=FONT_SMALL).pack(
+        _lbl(self, "Who paid whom, and how much?", fg=FG_DIM, font=FONT_SMALL).pack(
             anchor="w", **pad
         )
         _div(self).pack(fill="x", **pad, pady=4)
@@ -1436,12 +1473,12 @@ class SettlementDialog(tk.Toplevel):
         self._amount.trace_add("write", _preview)
         self._input_currency.trace_add("write", _preview)
 
-        # Datum
+        # Date
         _lbl(frm, "DATE", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
         self._date_picker = DatePickerFrame(frm, initial_ts=int(time.time()), bg=BG)
         self._date_picker.pack(anchor="w", pady=(2, 8))
 
-        # Notiz
+        # Note
         _lbl(frm, "NOTE (optional)", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
         self._note = tk.StringVar()
         tk.Entry(
@@ -1491,7 +1528,7 @@ class SettlementDialog(tk.Toplevel):
             if converted is None:
                 if not mb.askyesno(
                     "Rate missing",
-                    f"Kein Kurs {input_cur}->{self.group_currency}.\nUse amount unchanged?",
+                    f"No rate for {input_cur}->{self.group_currency}.\nUse amount unchanged?",
                     parent=self,
                 ):
                     return
@@ -1503,7 +1540,7 @@ class SettlementDialog(tk.Toplevel):
             amount = raw
 
         amount = to_minor(amount, self.group_currency)
-        if orig_amount is not None:
+        if orig_amount is not None and orig_currency:
             orig_amount = to_minor(orig_amount, orig_currency)
 
         self.result = {
@@ -1520,72 +1557,20 @@ class SettlementDialog(tk.Toplevel):
 
 
 # ---------------------------------------------------------------------------
-# Add Member Dialog
-# ---------------------------------------------------------------------------
-
-
-class AddMemberDialog(tk.Toplevel):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.title("Add Member")
-        self.configure(bg=BG)
-        self.resizable(False, False)
-        self.grab_set()
-        self.result = None
-        self._build()
-        self.wait_window()
-
-    def _build(self):
-        pad = {"padx": 24}
-        _lbl(self, "MEMBER", fg=GREEN, font=FONT_LARGE).pack(anchor="w", pady=(20, 2), **pad)
-        _div(self).pack(fill="x", **pad)
-        frm = tk.Frame(self, bg=BG, padx=24, pady=12)
-        frm.pack(fill="x")
-        _lbl(frm, "NAME", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
-        self._name_entry = tk.Entry(
-            frm, font=FONT, bg=PANEL, fg=FG, insertbackground=GREEN, relief="flat", bd=6
-        )
-        self._name_entry.pack(fill="x", pady=4)
-        _lbl(frm, "PUBLIC KEY (leave empty for temporary key)", fg=FG_DIM, font=FONT_SMALL).pack(
-            anchor="w", pady=(8, 0)
-        )
-        self._pk = tk.Entry(
-            frm, font=FONT_MONO, bg=PANEL, fg=FG_MUTED, insertbackground=GREEN, relief="flat", bd=6
-        )
-        self._pk.pack(fill="x", pady=4)
-        btn_row = tk.Frame(self, bg=BG, padx=24, pady=16)
-        btn_row.pack(fill="x")
-        _ghost(btn_row, "Cancel", self.destroy).pack(side="right", padx=(6, 0))
-        _btn(btn_row, "Add", self._save).pack(side="right")
-
-    def _save(self):
-        name = self._name_entry.get().strip()
-        if not name:
-            mb.showerror("Error", "Name is required.", parent=self)
-            return
-        self.result = {"name": name, "pubkey": self._pk.get().strip() or None}
-        self.destroy()
-
-
-# ---------------------------------------------------------------------------
-# App - Hauptfenster
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # Charts Window
 # ---------------------------------------------------------------------------
 
 
 class ChartsWindow(tk.Toplevel):
     """
-    Drei Diagramme in einem Fenster:
-      1. Ausgaben nach Kategorie (Balken)
-      2. Saldo pro Person (Balken, positiv/negativ)
+    Four charts in one window:
+      1. Expenses by category (bars)
+      2. Balance per person (bars, positive/negative)
       3. Cumulative expenses over time (line chart)
+      4. Balance history per person (line chart)
 
-    Nutzt matplotlib mit dem TkAgg-Backend.
-    Falls matplotlib nicht installiert ist: Fehlermeldung mit Installationshinweis.
+    Uses matplotlib with the TkAgg backend.
+    Without matplotlib: shows how to install it.
     """
 
     def __init__(self, parent, expenses, settlements, members, group_currency, own_pubkey):
@@ -1610,7 +1595,7 @@ class ChartsWindow(tk.Toplevel):
         def name(pk):
             return pk_to_name.get(pk, pk[:8] + "…")
 
-        # Farben passend zum App-Theme
+        # Colors matching the app theme
         DARK = "#111318"
         PANEL_ = "#191c24"
         FG_ = "#dde2ee"
@@ -1639,12 +1624,12 @@ class ChartsWindow(tk.Toplevel):
                 spine.set_edgecolor("#252a36")
             ax.title.set_fontsize(10)
 
-        # ── 1. Ausgaben nach Kategorie ───────────────────────────────
+        # ── 1. Expenses by category ───────────────────────────────
         ax1 = fig.add_subplot(3, 2, 1)
         style_ax(ax1, "Expenses by Category")
         from collections import defaultdict
 
-        by_cat = defaultdict(float)
+        by_cat: dict[str, float] = defaultdict(float)
         for e in expenses:
             by_cat[e.category] += e.amount
         if by_cat:
@@ -1668,7 +1653,7 @@ class ChartsWindow(tk.Toplevel):
                 0.5, 0.5, "No data", transform=ax1.transAxes, ha="center", va="center", color=DIM_
             )
 
-        # ── 2. Saldo pro Person ──────────────────────────────────────
+        # ── 2. Balance per person ──────────────────────────────────────
         ax2 = fig.add_subplot(3, 2, 2)
         style_ax(ax2, "Balance per Person")
         from ledger import compute_balances
@@ -1709,9 +1694,9 @@ class ChartsWindow(tk.Toplevel):
             import datetime
 
             sorted_exp = sorted(expenses, key=lambda e: e.display_date())
-            dates = [datetime.datetime.fromtimestamp(e.display_date()) for e in sorted_exp]
+            dates: Any = [datetime.datetime.fromtimestamp(e.display_date()) for e in sorted_exp]
             cumsum = []
-            total = 0.0
+            total = 0
             for e in sorted_exp:
                 total += e.amount
                 cumsum.append(total)
@@ -1719,13 +1704,13 @@ class ChartsWindow(tk.Toplevel):
             ax3.fill_between(dates, cumsum, alpha=0.15, color=COLS[0])
             ax3.set_ylabel(group_currency, color=DIM_, fontsize=9)
             ax3.yaxis.label.set_color(DIM_)
-            # Kategorie-Markierungen
+            # Category markers
             cat_colors = {}
             for i, cat in enumerate({e.category for e in sorted_exp}):
                 cat_colors[cat] = COLS[i % len(COLS)]
             for e, d, cs in zip(sorted_exp, dates, cumsum, strict=True):
                 ax3.scatter([d], [cs], color=cat_colors.get(e.category, DIM_), s=30, zorder=5)
-            # Legende
+            # Legend
             from matplotlib.patches import Patch
 
             legend_elements = [Patch(facecolor=c, label=cat) for cat, c in cat_colors.items()]
@@ -1743,7 +1728,7 @@ class ChartsWindow(tk.Toplevel):
                 0.5, 0.5, "No data", transform=ax3.transAxes, ha="center", va="center", color=DIM_
             )
 
-        # ── 4. Saldo-Verlauf pro Person ─────────────────────────────
+        # ── 4. Balance history per person ─────────────────────────────
         ax4 = fig.add_subplot(3, 1, 3)
         style_ax(ax4, "Balance History per Person over Time")
         if expenses:
@@ -1751,32 +1736,32 @@ class ChartsWindow(tk.Toplevel):
 
             from ledger import compute_balances
 
-            # Alle Events (Expenses + Settlements) zeitlich sortieren
+            # Sort all events (expenses + settlements) by time
             all_events = []
             for e in expenses:
                 all_events.append((e.display_date(), "expense", e))
             for s in settlements:
                 all_events.append((s.display_date(), "settlement", s))
             all_events.sort(key=lambda x: x[0])
-            # Saldo schrittweise berechnen
+            # Compute the balance step by step
             running_exp, running_set = [], []
-            pk_series = {_u(m)[0]: [] for m in members}
-            ts_series = []
+            pk_series: dict[str, list[int]] = {_u(m)[0]: [] for m in members}
+            ts_series: Any = []
             for ts, etype, obj in all_events:
                 if etype == "expense":
                     running_exp.append(obj)
                 else:
                     running_set.append(obj)
-                bals = compute_balances(running_exp, running_set)
+                running = compute_balances(running_exp, running_set)
                 ts_series.append(datetime.datetime.fromtimestamp(ts))
                 for m in members:
-                    pk_series[_u(m)[0]].append(bals.get(_u(m)[0], 0))
+                    pk_series[_u(m)[0]].append(running.get(_u(m)[0], 0))
             if ts_series:
                 for i, m in enumerate(members):
-                    vals = pk_series[_u(m)[0]]
+                    series = pk_series[_u(m)[0]]
                     col = COLS[i % len(COLS)]
-                    ax4.plot(ts_series, vals, color=col, linewidth=1.8, label=name(_u(m)[0]))
-                    ax4.fill_between(ts_series, vals, alpha=0.08, color=col)
+                    ax4.plot(ts_series, series, color=col, linewidth=1.8, label=name(_u(m)[0]))
+                    ax4.fill_between(ts_series, series, alpha=0.08, color=col)
                 ax4.axhline(0, color=DIM_, linewidth=0.8, linestyle="--")
                 ax4.set_ylabel(group_currency, color=DIM_, fontsize=9)
                 ax4.yaxis.label.set_color(DIM_)
@@ -1805,7 +1790,7 @@ class ChartsWindow(tk.Toplevel):
             )
             if path:
                 fig.savefig(path, facecolor=DARK, dpi=150)
-                mb.showinfo("Saved", f"Charts gespeichert:\n{path}", parent=self)
+                mb.showinfo("Saved", f"Charts saved:\n{path}", parent=self)
 
         _ghost(btn_row, "Save as PNG", save_png).pack(side="right", padx=12)
 
@@ -1817,9 +1802,9 @@ class ChartsWindow(tk.Toplevel):
 
 class ExportDialog(tk.Toplevel):
     """
-    Exportiert Ausgaben und Zahlungen als CSV oder PDF.
+    Exports expenses and payments as CSV or PDF.
     CSV: stdlib, no extra dependencies.
-    PDF: fpdf2 (pip install fpdf2). Fallback: HTML-Datei.
+    PDF: fpdf2 (pip install fpdf2). Without it: CSV only.
     """
 
     def __init__(self, parent, expenses, settlements, members, group_currency, group_name):
@@ -2003,24 +1988,25 @@ class ExportDialog(tk.Toplevel):
         pdf.set_auto_page_break(auto=True, margin=15)
         pdf.add_page()
 
-        # Titel
+        # Title
         pdf.set_font("Helvetica", "B", 16)
         pdf.set_text_color(0, 0, 0)
-        pdf.cell(0, 10, f"SplitP2P - {self.group_name}", ln=True)
+        pdf.cell(0, 10, f"SplitP2P - {self.group_name}", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", "", 9)
         pdf.set_text_color(100, 100, 100)
         pdf.cell(
             0,
             6,
             f"Exported {time.strftime('%Y-%m-%d %H:%M')}  | Currency: {self.currency}",
-            ln=True,
+            new_x="LMARGIN",
+            new_y="NEXT",
         )
         pdf.ln(4)
 
         def section(title):
             pdf.set_font("Helvetica", "B", 11)
             pdf.set_text_color(30, 158, 117)
-            pdf.cell(0, 8, title, ln=True)
+            pdf.cell(0, 8, title, new_x="LMARGIN", new_y="NEXT")
             pdf.set_text_color(0, 0, 0)
             pdf.line(pdf.get_x(), pdf.get_y(), pdf.get_x() + pdf.epw, pdf.get_y())
             pdf.ln(2)
@@ -2059,7 +2045,13 @@ class ExportDialog(tk.Toplevel):
                 )
             total = sum(e.amount for e in self.expenses)
             pdf.set_font("Helvetica", "B", 9)
-            pdf.cell(0, 6, f"Total: {format_amount(total, self.currency)} {self.currency}", ln=True)
+            pdf.cell(
+                0,
+                6,
+                f"Total: {format_amount(total, self.currency)} {self.currency}",
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
             pdf.ln(4)
 
         if self._incl_set.get() and self.settlements:
@@ -2134,7 +2126,7 @@ class ExportDialog(tk.Toplevel):
                     )
             else:
                 pdf.set_font("Helvetica", "", 9)
-                pdf.cell(0, 6, "All settled.", ln=True)
+                pdf.cell(0, 6, "All settled.", new_x="LMARGIN", new_y="NEXT")
 
         pdf.output(path)
         mb.showinfo("Exported", "PDF saved:\n" + path, parent=self)
@@ -2149,10 +2141,10 @@ class ActivityLogWindow(tk.Toplevel):
     """
     Shows all group changes in chronological order.
 
-    Quellen:
-      1. Persistente Ereignisse  - aus Expenses + Settlements rekonstruiert
+    Sources:
+      1. Persistent events  - reconstructed from expenses + settlements
          (who added/edited/deleted what and when)
-      2. Laufzeit-Ereignisse     - P2P-Sync, Peer-Verbindungen, Dateiempfang
+      2. Runtime events     - P2P sync, peer connections, received files
          (current session only, not persisted)
 
     The window can stay open; new runtime entries are
@@ -2290,7 +2282,7 @@ class ActivityLogWindow(tk.Toplevel):
         self._status_lbl.pack(side="left", padx=12, pady=6)
         _ghost(status, "Export TXT", self._export_txt).pack(side="right", padx=8)
 
-    # ── Daten aufbereiten ───────────────────────────────────────────
+    # ── Prepare data ───────────────────────────────────────────
 
     def _populate(self, expenses, settlements, runtime_log):
         """Combines all entries: persisted + runtime."""
@@ -2327,32 +2319,17 @@ class ActivityLogWindow(tk.Toplevel):
 
         # Comments (user + system) from DB
         if self._db is not None:
-            try:
-                from crypto import decrypt_comment
-                from storage import load_comments_for_expense
+            from storage import get_comments
 
-                # Collect all expense IDs
-                exp_map = {e.id: e.description for e in expenses}
-                for exp_id, exp_desc in exp_map.items():
-                    for _, blob in load_comments_for_expense(self._db, exp_id):
-                        c = decrypt_comment(blob, self._group_key)
-                        if c is None:
-                            continue
-                        is_own = c.author_pubkey == self._own_pubkey
-                        who = self._pk_to_name.get(c.author_pubkey, c.author_pubkey[:10] + "…")
-                        lvl = "syscmt" if c.kind == "system" else ("comment" if is_own else "recv")
-                        prefix = f"[{exp_desc[:30]}] "
-                        self._all_entries.append(
-                            (
-                                c.timestamp,
-                                lvl,
-                                prefix + f"{who}: {c.text}",
-                            )
-                        )
-            except Exception as _ce:
-                import logging as _log
-
-                _log.getLogger(__name__).debug("Comment load error: %s", _ce)
+            for e in expenses:
+                for c in get_comments(self._db, e.id):
+                    is_system = c["kind"] == "system"
+                    is_own = c["author_pubkey"] == self._own_pubkey
+                    who = "" if is_system else f"{self._member_name(c['author_pubkey'])}: "
+                    lvl = "syscmt" if is_system else ("comment" if is_own else "recv")
+                    self._all_entries.append(
+                        (c["timestamp"], lvl, f"[{e.description[:30]}] {who}{c['comment']}")
+                    )
 
         # Runtime entries (P2P events of this session)
         for ts, lvl, msg in runtime_log:
@@ -2482,7 +2459,7 @@ class ActivityLogWindow(tk.Toplevel):
             return
         with Path(path).open("w", encoding="utf-8") as f:
             f.write("SplitP2P - Activity Log\n")
-            f.write(f"Exportiert: {time.strftime('%d.%m.%Y %H:%M:%S')}\n")
+            f.write(f"Exported: {time.strftime('%d.%m.%Y %H:%M:%S')}\n")
             f.write("=" * 60 + "\n\n")
             for ts, lvl, msg in self._all_entries:
                 ts_str = time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(ts))
@@ -2492,6 +2469,11 @@ class ActivityLogWindow(tk.Toplevel):
 
 class App(tk.Tk):
     _refresh_job: str | None = None  # pending _schedule_refresh() timer
+    # Set by _init_identity() before anything uses them
+    _db: sqlite3.Connection
+    _own_key: "SigningKey"
+    # Set by the "Connect to peer" dialog, gets the error ("" = connected)
+    _on_connect_result: Callable[[str], None] | None = None
 
     def __init__(self):
         super().__init__()
@@ -2501,8 +2483,6 @@ class App(tk.Tk):
         self.geometry("1020x720")
         self.minsize(760, 520)
 
-        self._db = None
-        self._own_key = None
         self._own_pubkey = ""
         self._own_name = ""
         self._group_name = ""
@@ -2510,18 +2490,18 @@ class App(tk.Tk):
         self._group_topic = ""  # UUID, P2P routing topic
         self._group_id = ""  # = group_topic, used as PK in group_info
         self._group_currency = "EUR"
-        self._lamport_clock = 0  # lokale Lamport-Uhr
-        # Ledger-Cache: Salden + Settlements nur neu berechnen wenn noetig
+        self._lamport_clock = 0  # local Lamport clock
+        # Ledger cache: only recompute balances + settlements when needed
         self._ledger_cache_key = None
         self._cached_balances = {}
         self._cached_debts = []
         self._rates: dict = {}
-        self._network = None
+        self._network: P2PNetwork | None = None
         self._pending_downloads: set[str] = set()
         # Activity log (in-memory, max 500 entries)
         self._log: list[tuple[int, str, str]] = []  # (ts, level, msg)
         self._log_window = None
-        # Suche / Filter
+        # Search / filter
         self._search_text = tk.StringVar()
         self._filter_cat = tk.StringVar(value="All")
         self._filter_member = tk.StringVar(value="All")
@@ -2636,7 +2616,7 @@ class App(tk.Tk):
         _btn(toolbar, "+ Expense", self._add_expense).pack(side="right", padx=8, pady=6)
         _div(main).pack(fill="x")
 
-        # ── Suchzeile ────────────────────────────────────────────
+        # ── Search row ────────────────────────────────────────────
         search_bar = tk.Frame(main, bg=PANEL, pady=5)
         search_bar.pack(fill="x")
         _lbl(search_bar, "🔍", fg=FG_DIM, font=FONT, bg=PANEL, padx=8).pack(side="left")
@@ -2729,18 +2709,14 @@ class App(tk.Tk):
         self._lamport_clock = max(self._lamport_clock, received) + 1
         return self._lamport_clock
 
-    def _invalidate_cache(self) -> None:
-        """Ledger-Cache loeschen. Wird bei jeder Datenaenderung aufgerufen."""
-        self._ledger_cache_key = None
-
     def _get_cached_ledger(
         self,
         expenses: list,
         settlements: list,
     ) -> tuple:
         """
-        Gibt (balances, debts) zurueck.
-        Berechnet nur neu wenn sich der Cache-Key geaendert hat.
+        Returns (balances, debts).
+        Only recomputes when the cache key has changed.
         """
         from ledger import compute_balances, compute_settlements, ledger_cache_key
 
@@ -2749,7 +2725,7 @@ class App(tk.Tk):
             self._cached_balances = compute_balances(expenses, settlements)
             self._cached_debts = compute_settlements(self._cached_balances)
             self._ledger_cache_key = key
-            # Cache-Miss loggen (nur im Debug-Modus sichtbar)
+            # Log the cache miss (debug level only)
             import logging as _log
 
             _log.getLogger(__name__).debug(
@@ -2830,18 +2806,9 @@ class App(tk.Tk):
 
         self._group_name = dlg.result["group_name"]
         self._group_currency = dlg.result["group_currency"]
-        # Load group key from result or config
-        raw_key = dlg.result.get("group_key")
-        if not raw_key:
-            key_hex = groups.get(self._group_name, {}).get("key", "")
-            raw_key = bytes.fromhex(key_hex) if key_hex else b""
-        self._group_key = raw_key
-        self._group_topic = dlg.result.get("group_topic", "")
+        self._group_key = dlg.result["group_key"]
+        self._group_topic = dlg.result["group_topic"]
         self._group_id = self._group_topic
-        if not self._group_topic:
-            import uuid as _uuid
-
-            self._group_topic = str(_uuid.uuid4())
         groups[self._group_name] = {
             "key": self._group_key.hex(),
             "topic": self._group_topic,
@@ -2860,20 +2827,7 @@ class App(tk.Tk):
                 self._db, self._group_id, self._group_name, self._group_currency, self._group_key
             )
 
-        if self._group_id:
-            from storage import get_user, save_user
-
-            me = get_user(self._db, self._own_pubkey, self._group_id)
-            if not me or me["name"] != self._own_name:
-                save_user(
-                    self._db,
-                    group_id=self._group_id,
-                    public_key=self._own_pubkey,
-                    name=self._own_name,
-                    timestamp=int(time.time()),
-                    lamport_clock=0,
-                    signature="",
-                )
+        self._save_own_user()
 
         self.deiconify()
         self._load_rates_async()
@@ -2892,15 +2846,11 @@ class App(tk.Tk):
         self._group_topic = ""
         self._group_id = ""
         self._rates = {}
-        if self._network:
-            self._network.stop()
-            self._network = None
-        self._net_dot.configure(fg=FG_DIM)
-        self._net_label.configure(text="offline")
+        self._stop_network()
         self._do_group_select()
 
     def _show_qr(self):
-        """QR-Code der aktuellen Gruppe anzeigen."""
+        """Shows the QR code of the current group."""
         if not self._group_name or not self._group_key:
             mb.showinfo("No group", "Please open a group first.", parent=self)
             return
@@ -2909,14 +2859,14 @@ class App(tk.Tk):
         )
 
     def _import_qr(self):
-        """QR-Code einer anderen Gruppe einlesen."""
+        """Reads the QR code of another group."""
         dlg = QRImportDialog(self)
         if not dlg.result:
             return
         r = dlg.result
-        # Gruppe in Config speichern
         groups = self._cfg.get("groups", {})
-        groups[r["name"]] = {
+        name = _unique_group_name(groups, r["name"], r["topic"])
+        groups[name] = {
             "key": r["key"],
             "topic": r["topic"],
             "currency": r["currency"],
@@ -2925,7 +2875,7 @@ class App(tk.Tk):
         self._cfg.save()
         mb.showinfo(
             "Group imported",
-            f"Gruppe '{r['name']}' wurde importiert.\nWechsle zur Gruppe ueber 'Gruppe wechseln'.",
+            f"Group '{name}' was imported.\nUse 'Switch group' to open it.",
             parent=self,
         )
 
@@ -2935,9 +2885,7 @@ class App(tk.Tk):
         their multiaddr or just IP:port.  Useful when mDNS does not
         work (e.g. different subnets, VMs, VPN).
 
-        The peer's listen address is shown in the log at startup:
-          INFO network  P2P node started, peer ID: 12D3KooW...
-        and can be read from the network status panel.
+        The same dialog shows the address to enter on the other device.
         """
         if not self._network or not self._network.is_online:
             mb.showinfo("Offline", "Start the network first (needs a group open).", parent=self)
@@ -2955,10 +2903,9 @@ class App(tk.Tk):
         )
         _lbl(
             dlg,
-            "Enter the peer's multiaddr, IP:port or [IPv6]:port.\n"
-            "Example:  /ip4/192.168.1.42/tcp/8000/p2p/12D3KooW...\n"
-            "          /ip6/fe80::1/tcp/8000/p2p/12D3KooW...\n"
-            "          192.168.1.42:8000  or  [fe80::1%wlan0]:8000",
+            "Enter the address shown in this window on the other device.\n"
+            "Examples:  192.168.1.42:8000   [2001:db8::1]:8000\n"
+            "           /ip4/192.168.1.42/tcp/8000/p2p/16Uiu2HA...",
             fg=FG_DIM,
             font=FONT_SMALL,
             justify="left",
@@ -2981,21 +2928,31 @@ class App(tk.Tk):
             width=52,
         ).pack(fill="x", pady=(2, 4))
 
-        # Show own peer ID + listen addresses for easy sharing
-        own_id = self._network.peer_id or "?"
-        _lbl(frm, "YOUR PEER ID (share with the other side)", fg=FG_DIM, font=FONT_SMALL).pack(
+        # Own addresses, to be typed in on the other device
+        from discovery import lan_ipv4_addresses
+
+        own = "\n".join(f"{ip}:{self._network.port}" for ip in lan_ipv4_addresses())
+        _lbl(frm, "YOUR ADDRESS (enter on the other device)", fg=FG_DIM, font=FONT_SMALL).pack(
             anchor="w", pady=(10, 0)
         )
-        pid_frame = tk.Frame(frm, bg=BORDER, padx=1, pady=1)
-        pid_frame.pack(fill="x", pady=(2, 4))
-        pid_lbl = _lbl(pid_frame, own_id, fg=FG_MUTED, font=FONT_MONO, bg=PANEL, padx=6, pady=4)
-        pid_lbl.pack(anchor="w")
+        own_frame = tk.Frame(frm, bg=BORDER, padx=1, pady=1)
+        own_frame.pack(fill="x", pady=(2, 4))
+        _lbl(
+            own_frame,
+            own or "no local network found",
+            fg=FG_MUTED,
+            font=FONT_MONO,
+            bg=PANEL,
+            padx=6,
+            pady=4,
+            justify="left",
+        ).pack(anchor="w")
 
-        def copy_id():
+        def copy_address():
             dlg.clipboard_clear()
-            dlg.clipboard_append(own_id)
+            dlg.clipboard_append(own.split("\n")[0])
 
-        _ghost(frm, "Copy peer ID", copy_id).pack(anchor="w", pady=(0, 8))
+        _ghost(frm, "Copy address", copy_address).pack(anchor="w", pady=(0, 8))
 
         status_lbl = _lbl(frm, "", fg=FG_DIM, font=FONT_SMALL, bg=BG)
         status_lbl.pack(anchor="w", pady=(4, 0))
@@ -3005,31 +2962,25 @@ class App(tk.Tk):
             if not addr:
                 mb.showerror("Error", "Address is required.", parent=dlg)
                 return
-            # Accept plain IP:port, [IPv6]:port or full multiaddr
-            if not addr.startswith("/"):
-                import re as _re
+            from network import parse_peer_address
 
-                m6 = _re.match(r"^\[([0-9a-fA-F:]+(?:%[\w]+)?)\]:(\d+)$", addr)
-                m4 = _re.match(r"^([0-9.]+):(\d+)$", addr)
-                if m6:
-                    addr = f"/ip6/{m6.group(1)}/tcp/{m6.group(2)}"
-                elif m4:
-                    addr = f"/ip4/{m4.group(1)}/tcp/{m4.group(2)}"
-                else:
-                    mb.showerror(
-                        "Error",
-                        "Formats accepted:\n"
-                        "/ip4/x.x.x.x/tcp/port/p2p/PeerID\n"
-                        "/ip6/addr/tcp/port/p2p/PeerID\n"
-                        "192.168.x.x:port  or  [fe80::1]:port",
-                        parent=dlg,
-                    )
-                    return
+            try:
+                addr = parse_peer_address(addr)
+            except ValueError as e:
+                mb.showerror("Error", f"Invalid address: {e}", parent=dlg)
+                return
+            if not self._network:
+                return
             status_lbl.configure(text="Connecting...", fg=AMBER)
-            dlg.update_idletasks()
             self._network.connect_to_peer(addr)
-            self._append_log("net", f"Manual connect: {addr[-50:]}")
-            status_lbl.configure(text="Connect request sent. Check the log for result.", fg=GREEN)
+
+        def show_result(error):
+            if status_lbl.winfo_exists():
+                status_lbl.configure(
+                    text=f"Failed: {error}" if error else "Connected.", fg=RED if error else GREEN
+                )
+
+        self._on_connect_result = show_result
 
         btn_row = tk.Frame(dlg, bg=BG, padx=24, pady=16)
         btn_row.pack(fill="x")
@@ -3039,7 +2990,7 @@ class App(tk.Tk):
 
     def _open_settings(self, first_run=False):
         dlg = tk.Toplevel(self)
-        dlg.title("Einstellungen")
+        dlg.title("Settings")
         dlg.configure(bg=BG)
         dlg.resizable(False, False)
         dlg.grab_set()
@@ -3050,6 +3001,7 @@ class App(tk.Tk):
         frm.pack(fill="x")
         _lbl(frm, "DISPLAY NAME", fg=FG_DIM, font=FONT_SMALL).pack(anchor="w")
         name_var = tk.StringVar(value=self._own_name)
+        inet_var = tk.BooleanVar(value=self._cfg.get("internet_discovery", False))
         tk.Entry(
             frm,
             textvariable=name_var,
@@ -3092,10 +3044,10 @@ class App(tk.Tk):
 
                 def pick(v=var, d=is_dir):
                     p = (
-                        fd.askdirectory(title="Ordner", parent=dlg)
+                        fd.askdirectory(title="Folder", parent=dlg)
                         if d
                         else fd.asksaveasfilename(
-                            title="Datenbankdatei",
+                            title="Database file",
                             parent=dlg,
                             defaultextension=".db",
                             filetypes=[("SQLite", "*.db"), ("All", "*.*")],
@@ -3121,6 +3073,33 @@ class App(tk.Tk):
                 wraplength=340,
             ).pack(anchor="w")
 
+            _div(dlg).pack(fill="x", padx=24, pady=(12, 0))
+            _lbl(dlg, "NETWORK", fg=GREEN, font=FONT_LARGE).pack(anchor="w", pady=(12, 2), padx=24)
+            _div(dlg).pack(fill="x", padx=24)
+            nfrm = tk.Frame(dlg, bg=BG, padx=24, pady=8)
+            nfrm.pack(fill="x")
+            tk.Checkbutton(
+                nfrm,
+                text="Find group members over the internet",
+                variable=inet_var,
+                bg=BG,
+                fg=FG,
+                selectcolor=PANEL,
+                activebackground=BG,
+                activeforeground=FG,
+                font=FONT,
+            ).pack(anchor="w")
+            _lbl(
+                nfrm,
+                "Uses the public IPFS network. It publishes this device's IP address under a "
+                "key only group members can compute, and asks your router to open a port. "
+                "At least one member must be reachable from the internet.",
+                fg=FG_DIM,
+                font=FONT_SMALL,
+                justify="left",
+                wraplength=340,
+            ).pack(anchor="w")
+
         def save():
             n = name_var.get().strip()
             if not n:
@@ -3129,18 +3108,8 @@ class App(tk.Tk):
             self._own_name = n
             self._cfg.set("display_name", n)
             self._cfg.save()
-            if self._db and self._group_id:
-                from storage import save_user
-
-                save_user(
-                    self._db,
-                    group_id=self._group_id,
-                    public_key=self._own_pubkey,
-                    name=self._own_name,
-                    timestamp=int(time.time()),
-                    lamport_clock=0,
-                    signature="",
-                )
+            if self._save_own_user() and self._network:
+                self._network.publish_member(self._own_user())
             self._identity_label.configure(text=f"{self._own_name}  ·  {self._own_pubkey[:12]}…")
             if not first_run:
                 new_db = db_var.get().strip()
@@ -3149,6 +3118,12 @@ class App(tk.Tk):
                     self._cfg.set("db_path", new_db)
                     self._cfg.set("storage_dir", new_att)
                     self._cfg.save()
+                if inet_var.get() != self._cfg.get("internet_discovery", False):
+                    self._cfg.set("internet_discovery", inet_var.get())
+                    self._cfg.save()
+                    if self._network:
+                        self._stop_network()
+                        self._start_network()
             dlg.destroy()
             if first_run:
                 self._do_group_select()
@@ -3162,7 +3137,7 @@ class App(tk.Tk):
         _btn(btn_row, "Save", save).pack(side="right")
         dlg.wait_window()
 
-    # ── Wechselkurse ────────────────────────────────────────────────
+    # ── Exchange rates ────────────────────────────────────────────────
 
     def _load_rates_async(self):
         def _work():
@@ -3188,10 +3163,10 @@ class App(tk.Tk):
         threading.Thread(target=_work, daemon=True, name="rates-force").start()
 
     def _update_rates_ui(self, age_str, force=False, ok=True):
-        self._rates_age_label.configure(text=f"Stand: {age_str}")
+        self._rates_age_label.configure(text=f"Updated: {age_str}")
         if force:
             self._rates_status.configure(
-                text=f"✓ Kurse aktualisiert ({age_str})" if ok else "⚠ Online fetch failed",
+                text=f"✓ Rates updated ({age_str})" if ok else "⚠ Online fetch failed",
                 fg=GREEN if ok else RED,
             )
         else:
@@ -3202,7 +3177,7 @@ class App(tk.Tk):
         for w in self._rates_frame.winfo_children():
             w.destroy()
         if not self._rates:
-            _lbl(self._rates_frame, "Keine Kurse", fg=FG_DIM, font=FONT_SMALL, bg=PANEL).pack(
+            _lbl(self._rates_frame, "No rates", fg=FG_DIM, font=FONT_SMALL, bg=PANEL).pack(
                 anchor="w"
             )
             return
@@ -3223,9 +3198,7 @@ class App(tk.Tk):
                 row, f"= {rate:.4f} {self._group_currency}", fg=FG, font=FONT_SMALL, bg=PANEL
             ).pack(side="left", padx=4)
 
-    # ── Mitglieder ──────────────────────────────────────────────────
-
-    # ── Ausgaben ────────────────────────────────────────────────────
+    # ── Expenses ────────────────────────────────────────────────────
 
     def _load_expenses(self):
         from models import Attachment, Expense, Split
@@ -3512,7 +3485,7 @@ class App(tk.Tk):
             comment=text,
         )
 
-    # ── Ausgleichszahlungen ─────────────────────────────────────────
+    # ── Payments ─────────────────────────────────────────
 
     def _record_settlement(self, prefill: dict | None = None):
         from models import format_amount
@@ -3740,7 +3713,7 @@ class App(tk.Tk):
         names = ["All"] + [_u(u)[1] for u in users]
         self._member_filter_cb.configure(values=names)
 
-        # Suchbegriff + Filter auslesen
+        # Read search term + filters
         query = self._search_text.get().lower().strip()
         cat_f = self._filter_cat.get()
         mbr_f = self._filter_member.get()
@@ -3815,7 +3788,7 @@ class App(tk.Tk):
         left = tk.Frame(row, bg=PANEL)
         left.pack(side="left", fill="x", expand=True)
 
-        # Kategorie-Badge + Beschreibung
+        # Category badge + description
         top = tk.Frame(left, bg=PANEL)
         top.pack(fill="x")
         _lbl(top, exp.category, fg=FG_DIM, font=FONT_SMALL, bg=PANEL, padx=0, pady=0).pack(
@@ -3826,7 +3799,7 @@ class App(tk.Tk):
         ts_str = time.strftime("%d.%m.%Y", time.localtime(exp.display_date()))
         _lbl(
             left,
-            f"{name(exp.payer_key)} hat bezahlt  ·  {ts_str}",
+            f"{name(exp.payer_key)} paid  ·  {ts_str}",
             fg=FG_DIM,
             font=FONT_SMALL,
             bg=PANEL,
@@ -3877,7 +3850,7 @@ class App(tk.Tk):
                 cursor="hand2",
                 activebackground=PANEL,
                 activeforeground=FG,
-                command=lambda a=exp.attachment: AttachmentViewer(self, a.sha256, a.filename),
+                command=partial(AttachmentViewer, self, sha, exp.attachment.filename),
             ).pack(anchor="w")
 
         right = tk.Frame(row, bg=PANEL)
@@ -3897,7 +3870,7 @@ class App(tk.Tk):
             _ghost(btn_r, "✎", lambda e=exp: self._edit_expense(e)).pack(side="left", padx=2)
             _ghost(btn_r, "✕", lambda e=exp: self._delete_expense(e)).pack(side="left", padx=2)
         else:
-            # Nur lesend: kein Edit/Delete fuer fremde Ausgaben
+            # Read only: no edit/delete for other people's expenses
             _lbl(btn_r, "(read only)", fg=FG_DIM, font=FONT_SMALL, bg=PANEL).pack(
                 side="left", padx=4
             )
@@ -3917,7 +3890,7 @@ class App(tk.Tk):
         ts_str = time.strftime("%d.%m.%Y", time.localtime(s.display_date()))
         _lbl(
             left,
-            f"↔  {name(s.from_key)} bezahlte {name(s.to_key)}  ·  {ts_str}",
+            f"↔  {name(s.from_key)} paid {name(s.to_key)}  ·  {ts_str}",
             fg=PURPLE,
             font=FONT_BOLD,
             bg=BG,
@@ -3951,7 +3924,7 @@ class App(tk.Tk):
 
         _div(self._event_list).pack(fill="x")
 
-    # ── Netzwerk ────────────────────────────────────────────────────
+    # ── Network ────────────────────────────────────────────────────
 
     def _start_network(self):
         from network import NetworkCallbacks, P2PNetwork
@@ -3961,7 +3934,13 @@ class App(tk.Tk):
                 self2._app = app
 
             def _ui(self2, fn, *a):
-                self2._app.after(0, lambda: fn(*a))
+                def run():
+                    # Late events of a network that was replaced (group
+                    # switched, settings changed) would hit the wrong group
+                    if self2._app._network is network:
+                        fn(*a)
+
+                self2._app.after(0, run)
 
             def on_expense_received(self2, expense):
                 self2._ui(self2._app._on_net_expense, expense)
@@ -3982,17 +3961,22 @@ class App(tk.Tk):
                 self2._ui(self2._app._on_net_user, user)
 
             def on_peer_connected(self2, pid):
-                def _on_connect(p=pid):
-                    if hasattr(self2._app, "_pending_downloads"):
-                        self2._app._pending_downloads.clear()
+                def _on_connect():
+                    self2._app._pending_downloads.clear()
                     self2._app._on_peer_change()
-                    self2._app._append_log("net", f"Peer connected: {p[:20]}...")
+                    self2._app._append_log("net", f"Peer connected: {pid[:20]}...")
 
-                self2._app.after(0, _on_connect)
+                self2._ui(_on_connect)
 
             def on_peer_disconnected(self2, pid):
-                self2._app.after(0, self2._app._on_peer_change)
+                self2._ui(self2._app._on_peer_change)
                 self2._ui(self2._app._append_log, "net", f"Peer disconnected: {pid[:20]}...")
+
+            def on_connect_result(self2, address, error):
+                result = f"failed: {error}" if error else "connected"
+                self2._ui(self2._app._append_log, "net", f"Connect to {address[-50:]}: {result}")
+                if self2._app._on_connect_result:
+                    self2._ui(self2._app._on_connect_result, error)
 
             def on_status_changed(self2, online, pid):
                 self2._ui(self2._app._on_net_status, online, pid)
@@ -4004,51 +3988,72 @@ class App(tk.Tk):
                 )
 
             def on_file_received(self2, sha256):
-                self2._app.after(0, self2._app._refresh)
+                self2._ui(self2._app._refresh)
                 self2._ui(self2._app._append_log, "sync", f"File received: {sha256[:16]}...")
 
             def on_history_synced(self2, counts):
                 total = sum(counts.values()) if isinstance(counts, dict) else counts
                 if total > 0:
-                    self2._app.after(0, self2._app._refresh)
+                    self2._ui(self2._app._refresh)
                 self2._ui(self2._app._append_log, "sync", f"History sync: +{counts}")
 
-        self._network = P2PNetwork(
-            self._group_key, self._group_topic, _CB(self), db=self._db, group_id=self._group_id
+        network = P2PNetwork(
+            self._group_key,
+            self._group_topic,
+            _CB(self),
+            db=self._db,
+            group_id=self._group_id,
+            internet_discovery=self._cfg.get("internet_discovery", False),
         )
-        self._network.set_own_identity(self._own_pubkey, self._own_name, int(time.time()))
-        self._network.start_in_thread()
+        self._network = network
+        network.set_own_user(self._own_user())
+        network.start_in_thread()
+
+    def _stop_network(self):
+        if self._network:
+            self._network.stop()
+            self._network = None
+        self._pending_downloads.clear()
+        self._net_dot.configure(fg=FG_DIM)
+        self._net_label.configure(text="offline")
+
+    def _own_user(self):
+        """The own member record of the current group, as stored and signed."""
+        from models import User
+        from storage import get_user
+
+        row = get_user(self._db, self._own_pubkey, self._group_id)
+        assert row is not None  # _save_own_user() runs when the group is opened
+        return User.from_wire_dict(dict(row))
+
+    def _save_own_user(self) -> bool:
+        """
+        Stores the own member record of the current group if it is missing,
+        renamed or unsigned (peers refuse those). Returns whether it changed.
+        """
+        if not self._group_id:
+            return False
+        from crypto import sign_record, verify_record
+        from models import User
+        from storage import get_user, save_user
+
+        row = get_user(self._db, self._own_pubkey, self._group_id)
+        me = User.from_wire_dict(dict(row)) if row else None
+        if me and me.name == self._own_name and verify_record(me, self._own_pubkey):
+            return False
+        clock = me.lamport_clock + 1 if me else 0
+        me = User.create(self._own_pubkey, self._own_name, self._group_id, clock)
+        me.signature = sign_record(me, self._own_key)
+        return save_user(self._db, **me.to_wire_dict())
 
     def _on_net_status(self, online, peer_id):
         if online:
             short = peer_id[:20] + "..." if len(peer_id) > 20 else peer_id
             self._net_dot.configure(fg=GREEN)
             self._net_label.configure(text=f"online  {short}", fg=FG_MUTED)
-            # Save own user locally so we appear in the member list
-            if self._db and self._group_id:
-                from storage import save_user
-
-                save_user(
-                    self._db,
-                    group_id=self._group_id,
-                    public_key=self._own_pubkey,
-                    name=self._own_name,
-                    timestamp=int(time.time()),
-                    lamport_clock=0,
-                    signature="",
-                )
-                self._refresh()
-            # Announce own identity via GossipSub
+            # Members that connect later get the announcement when they do
             if self._network:
-                self._network.publish_member(self._own_pubkey, self._own_name, int(time.time()))
-                self._append_log("net", f"Member announced: {self._own_name}")
-
-            # Re-announce after 3s — mesh may not be ready immediately
-            def _reannounce():
-                if self._network:
-                    self._network.publish_member(self._own_pubkey, self._own_name, int(time.time()))
-
-            self.after(3000, _reannounce)
+                self._network.publish_member(self._own_user())
         else:
             self._net_dot.configure(fg=FG_DIM)
             self._net_label.configure(
@@ -4172,7 +4177,7 @@ class App(tk.Tk):
         """
         Appends an entry to the in-memory log.
         level: 'info' | 'sync' | 'net' | 'warn'
-        Aktualisiert das Log-Fenster falls es offen ist.
+        Updates the log window if it is open.
         """
         import time as _t
 
@@ -4224,7 +4229,7 @@ class App(tk.Tk):
         self._sync_label.configure(text="Syncing...", fg=AMBER)
         self._network.request_history_from_all()
 
-    # ── Filter-Helfer ────────────────────────────────────────────────
+    # ── Filter helpers ────────────────────────────────────────────────
 
     def _apply_filters(self):
         """Called on every search bar change."""

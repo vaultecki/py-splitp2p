@@ -1,3 +1,6 @@
+import sqlite3
+from typing import Any
+
 import pytest
 
 import storage
@@ -8,6 +11,12 @@ def db():
     conn = storage.init_db(":memory:")
     yield conn
     conn.close()
+
+
+def _expense_row(db, expense_id) -> sqlite3.Row:
+    row = storage.get_expense(db, expense_id)
+    assert row is not None
+    return row
 
 
 def test_init_db_creates_expected_tables(db):
@@ -31,6 +40,7 @@ def test_init_db_creates_expected_tables(db):
 def test_group_info_save_and_get(db):
     storage.save_group_info(db, "g1", "Trip", "EUR", b"0" * 32)
     row = storage.get_group_info(db, "g1")
+    assert row is not None
     assert row["name"] == "Trip"
     assert row["currency"] == "EUR"
     assert storage.get_group_key(db, "g1") == b"0" * 32
@@ -52,6 +62,7 @@ def test_save_user_insert_and_update(db):
     )
     assert ok is True
     row = storage.get_user(db, "pk1", "g1")
+    assert row is not None
     assert row["name"] == "Alice"
 
     # Newer lamport_clock wins
@@ -65,7 +76,9 @@ def test_save_user_insert_and_update(db):
         signature="sig2",
     )
     assert ok2 is True
-    assert storage.get_user(db, "pk1", "g1")["name"] == "Alice2"
+    row = storage.get_user(db, "pk1", "g1")
+    assert row is not None
+    assert row["name"] == "Alice2"
 
 
 def test_save_user_rejects_stale_lamport_clock(db):
@@ -88,7 +101,9 @@ def test_save_user_rejects_stale_lamport_clock(db):
         signature="sig-stale",
     )
     assert ok is False
-    assert storage.get_user(db, "pk1", "g1")["name"] == "Alice"
+    row = storage.get_user(db, "pk1", "g1")
+    assert row is not None
+    assert row["name"] == "Alice"
 
 
 def test_get_all_users_sorted_by_name(db):
@@ -109,7 +124,7 @@ def test_get_all_users_sorted_by_name(db):
 
 
 def _save_expense(db, **overrides):
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "id": "e1",
         "group_id": "g1",
         "timestamp": 100,
@@ -127,6 +142,7 @@ def _save_expense(db, **overrides):
 def test_save_and_get_expense(db):
     assert _save_expense(db) is True
     row = storage.get_expense(db, "e1")
+    assert row is not None
     assert row["description"] == "Dinner"
     assert row["amount"] == 1000
 
@@ -145,7 +161,7 @@ def test_save_expense_rejects_other_author(db):
     _save_expense(db, timestamp=100, lamport_clock=5, author_pubkey="bob", description="Old")
     won = _save_expense(db, timestamp=200, lamport_clock=9, author_pubkey="zzz", description="New")
     assert won is False
-    assert storage.get_expense(db, "e1")["description"] == "Old"
+    assert _expense_row(db, "e1")["description"] == "Old"
 
 
 def test_save_and_get_splits(db):

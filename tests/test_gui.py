@@ -1,11 +1,12 @@
+import json
 import tkinter as tk
 from tkinter import ttk
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from gui import (
-    AddMemberDialog,
     ChartsWindow,
     ExpenseDialog,
     ExportDialog,
@@ -18,6 +19,7 @@ from gui import (
     _decode_group_qr,
     _encode_group_qr,
     _u,
+    _unique_group_name,
 )
 
 
@@ -35,10 +37,10 @@ USERS = [
 ]
 
 
-def _current_dialog(root) -> ExpenseDialog:
+def _current_dialog(root) -> Any:
     tops = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
     assert tops, "ExpenseDialog window not found under root"
-    return tops[-1]  # type: ignore[return-value]
+    return tops[-1]
 
 
 def _open_and_save(root, act) -> dict:
@@ -106,6 +108,21 @@ def test_group_qr_encode_decode_roundtrip():
 def test_group_qr_decode_rejects_unknown_version():
     with pytest.raises(ValueError):
         _decode_group_qr('{"v": 1, "name": "x", "pw": "y", "salt": "00", "currency": "EUR"}')
+
+
+@pytest.mark.parametrize("key", ["", "00" * 16, "not hex"])
+def test_group_qr_decode_rejects_bad_key(key):
+    payload = json.dumps({"v": 3, "name": "x", "key": key, "topic": "t", "currency": "EUR"})
+    with pytest.raises(ValueError):
+        _decode_group_qr(payload)
+
+
+def test_unique_group_name_keeps_other_groups():
+    groups = {"Trip": {"topic": "t1"}, "Trip (2)": {"topic": "t2"}}
+    assert _unique_group_name(groups, "New", "t9") == "New"
+    assert _unique_group_name(groups, "Trip", "t9") == "Trip (3)"
+    assert _unique_group_name(groups, "Trip", "t2") == "Trip (2)"  # re-import: same group
+    assert _unique_group_name({"Old": {}}, "Old", "t9") == "Old (2)"  # legacy, no topic
 
 
 def test_expense_dialog_equal_split(root):
@@ -421,30 +438,6 @@ def test_expense_dialog_edit_prefills_equal_split(root):
     root.after(50, run_act)
     ExpenseDialog(root, USERS, "alice", "EUR", {}, exp)
     assert holder["result"]["split_mode"] == "equal"
-
-
-def test_add_member_dialog_requires_name(root):
-    """AddMemberDialog appears to be unreachable from the app UI (no call
-    site instantiates it), but its own validation logic is worth locking in."""
-
-    def act(dlg):
-        with patch("gui.mb.showerror"):
-            dlg._save()
-        assert dlg.result is None  # empty name rejected, dialog stays open
-        dlg._name_entry.insert(0, "Dave")
-        dlg._pk.insert(0, "  ")  # blank pubkey -> None
-        dlg._save()
-
-    holder: dict = {}
-
-    def run_act():
-        dlg = _current_dialog(root)
-        act(dlg)
-        holder["result"] = dlg.result
-
-    root.after(50, run_act)
-    AddMemberDialog(root)
-    assert holder["result"] == {"name": "Dave", "pubkey": None}
 
 
 def test_storage_setup_dialog_creates_directories(root, tmp_path):
@@ -1053,3 +1046,176 @@ def test_add_expense_with_new_attachment_round_trips(root, tmp_path):
 
     app._refresh()
     assert len(app._event_list.winfo_children()) > 0
+
+
+def test_group_import_does_not_overwrite_group_of_same_name(root):
+    groups = {"Trip": {"key": "11" * 32, "topic": "t1", "currency": "EUR"}}
+    imported = {"name": "Trip", "key": "22" * 32, "topic": "t2", "currency": "EUR"}
+    holder: dict = {}
+
+    def act():
+        dlg = _current_dialog(root)
+        with patch("gui.QRImportDialog", lambda parent: MagicMock(result=imported)):
+            dlg._import_qr()
+        holder["result"] = dlg.result
+
+    root.after(50, act)
+    GroupSelectDialog(root, groups, "")
+    assert groups["Trip"]["key"] == "11" * 32
+    assert groups["Trip (2)"]["key"] == "22" * 32
+    assert holder["result"]["group_name"] == "Trip (2)"
+
+
+def test_group_without_key_is_refused(root):
+    """Groups of old versions have only a password; opening one without a key
+    would run it unencrypted."""
+    holder: dict = {}
+
+    def act():
+        dlg = _current_dialog(root)
+        with patch("gui.mb.showerror") as err:
+            dlg._confirm()
+        holder.update(result=dlg.result, shown=err.called)
+        dlg.destroy()
+
+    root.after(50, act)
+    GroupSelectDialog(root, {"Old": {"password": "x", "currency": "EUR"}}, "Old")
+    assert holder == {"result": None, "shown": True}
+
+
+def test_own_user_is_signed_and_updated_on_rename(root):
+    import crypto
+    import storage
+
+    key = crypto.generate_private_key()
+    pub = crypto.get_public_key_hex(key)
+    app = _make_bare_app(root, storage.init_db(":memory:"), own_pubkey=pub)
+    app._own_key, app._own_name = key, "Alice"
+
+    assert app._save_own_user()
+    first = app._own_user()
+    assert crypto.verify_record(first, pub)
+    assert not app._save_own_user()  # nothing changed
+
+    app._own_name = "Alicia"
+    assert app._save_own_user()
+    renamed = app._own_user()
+    assert renamed.name == "Alicia"
+    assert renamed.lamport_clock > first.lamport_clock
+    assert crypto.verify_record(renamed, pub)
+
+
+def test_events_of_a_replaced_network_are_ignored(root):
+    import crypto
+    import storage
+
+    key = crypto.generate_private_key()
+    db = storage.init_db(":memory:")
+    app = _make_bare_app(root, db, own_pubkey=crypto.get_public_key_hex(key))
+    app._own_key, app._own_name = key, "Alice"
+    app._group_key, app._group_topic = b"k" * 32, "g1"
+    app._cfg = MagicMock()
+    app._cfg.get.return_value = False
+    app._save_own_user()
+    app.after = lambda ms, fn: fn()
+    handler = MagicMock()
+    app._on_net_expense = handler
+
+    with patch("network.P2PNetwork.start_in_thread"):
+        app._start_network()
+        old = app._network
+        assert old is not None
+        old.callbacks.on_expense_received("a")
+        app._start_network()
+        old.callbacks.on_expense_received("b")
+        assert app._network is not None
+        app._network.callbacks.on_expense_received("c")
+    assert [c.args[0] for c in handler.call_args_list] == ["a", "c"]
+
+
+def _app_with_network(root, network):
+    """An App window without __init__, enough for the settings/connect dialogs."""
+    import crypto
+    import storage
+
+    key = crypto.generate_private_key()
+    app = _make_bare_app(
+        root, storage.init_db(":memory:"), own_pubkey=crypto.get_public_key_hex(key)
+    )
+    app._own_key, app._own_name = key, "Alice"
+    app._network = network
+    app._cfg = MagicMock()
+    app._cfg.get.side_effect = lambda k, default=None: default
+    app._identity_label = tk.Label(root)
+    app._net_dot, app._net_label = tk.Label(root), tk.Label(root)
+    app.tk, app._w, app.children, app.master = root.tk, root._w, root.children, None  # type: ignore[assignment]
+    app._save_own_user()
+    return app
+
+
+def _widgets(parent, cls):
+    for w in parent.winfo_children():
+        if isinstance(w, cls):
+            yield w
+        yield from _widgets(w, cls)
+
+
+def _click(dlg, text):
+    next(b for b in _widgets(dlg, tk.Button) if b.cget("text") == text).invoke()
+
+
+def test_settings_announce_new_name_and_restart_for_internet_discovery(root):
+    net = MagicMock()
+    app = _app_with_network(root, net)
+
+    def act():
+        dlg = _current_dialog(root)
+        entry = next(iter(_widgets(dlg, tk.Entry)))
+        entry.delete(0, "end")
+        entry.insert(0, "Alicia")
+        next(iter(_widgets(dlg, tk.Checkbutton))).invoke()
+        _click(dlg, "Save")
+
+    root.after(50, act)
+    with patch.object(app, "_start_network") as start:
+        app._open_settings()
+    assert net.publish_member.call_args[0][0].name == "Alicia"
+    app._cfg.set.assert_any_call("internet_discovery", True)
+    net.stop.assert_called_once()
+    start.assert_called_once()
+
+
+def test_connect_dialog_shows_own_address_and_result(root):
+    net = MagicMock(is_online=True, port=8001)
+    app = _app_with_network(root, net)
+    texts = []
+
+    def labels(dlg):
+        return " | ".join(w.cget("text") for w in _widgets(dlg, tk.Label))
+
+    def act():
+        dlg = _current_dialog(root)
+        texts.append(labels(dlg))
+        entry = next(iter(_widgets(dlg, tk.Entry)))
+        entry.insert(0, "nonsense")
+        with patch("gui.mb.showerror") as err:
+            _click(dlg, "Connect")
+        assert err.called
+        entry.delete(0, "end")
+        entry.insert(0, "192.168.1.42:8000")
+        _click(dlg, "Connect")
+        assert app._on_connect_result is not None
+        app._on_connect_result("nobody answered")
+        texts.append(labels(dlg))
+        app._on_connect_result("")
+        texts.append(labels(dlg))
+        dlg.destroy()
+        app._on_connect_result("too late")  # dialog closed: must not raise
+
+    root.after(50, act)
+    with patch("discovery.lan_ipv4_addresses", return_value=["192.168.1.7"]):
+        app._manual_connect()
+    net.connect_to_peer.assert_called_once_with("/ip4/192.168.1.42/tcp/8000")
+    assert "192.168.1.7:8001" in texts[0]
+    assert "Failed: nobody answered" in texts[1]
+    assert "Connected." in texts[2]

@@ -1,9 +1,8 @@
 # Manual two-device P2P test checklist
 
-The one thing that still hasn't been exercised end-to-end: two real
-instances of the app actually syncing data with each other over GossipSub.
-Everything below either only had a single instance tested (smoke test) or
-was never run against real hardware/network conditions at all.
+Sync between nodes on one machine is covered by automated tests and scripts.
+Two physical devices, real WLANs, firewalls and routers are not. That is what
+this list is for.
 
 Needs two machines (or two separate `~/.config/SplitP2P` profiles / VMs if
 only one machine is available — see "Single-machine variant" at the bottom).
@@ -27,6 +26,26 @@ only one machine is available — see "Single-machine variant" at the bottom).
       member list (not blank, not a truncated raw pubkey) — this is the
       `_u()`/`sqlite3.Row` bug fixed this session; a blank/wrong name here
       means it regressed.
+
+## Connecting
+
+- [ ] Same WLAN: within about 10 seconds both show "1 peer". If not, check the
+      firewall (incoming TCP 8000, UDP 5353) and whether the WLAN isolates
+      clients (guest networks often do).
+- [ ] Same with a VPN active on one device.
+- [ ] "Connect to peer": enter the `IP:port` shown in that dialog on the other
+      device. It says "Connected." An address where nothing runs gives
+      "Failed: ...".
+- [ ] Turn WLAN off and on again on one device. It reconnects within a minute.
+- [ ] Settings: change the display name. The other device shows the new name
+      within a few seconds, without a restart.
+- [ ] Create a second group with the same name as an existing one. Both are
+      listed ("Name" and "Name (2)") and open with their own data.
+- [ ] Internet: put one device on another network (e.g. phone hotspot), enable
+      "Find group members over the internet" on both. Within a few minutes
+      they connect. `splitp2p.log` says whether a device is reachable
+      ("Reachable from the internet at" / "has no public address"); at least
+      one must be.
 
 ## Core sync
 
@@ -93,7 +112,5 @@ HOME=/tmp/splitp2p-a python main.py
 HOME=/tmp/splitp2p-b python main.py   # in a second terminal
 ```
 
-mDNS peer discovery should still find both on `localhost`/LAN. This is
-weaker than two real devices (same machine, same network stack) but still
-exercises real GossipSub message exchange between two separate processes,
-which the automated smoke test does not (it only ever runs one instance).
+Both find each other via mDNS; the second one uses port 8001. This is weaker
+than two real devices (same machine, same network stack).

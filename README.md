@@ -10,8 +10,8 @@ goal, not something that exists yet — see [Kotlin/Android Roadmap](#kotlinandr
 
 **Status:** working prototype, exercised through a pytest suite covering the
 core logic (ledger, models, crypto, storage, currency) and the GUI dialogs
-that were easiest to get wrong. Real two-peer P2P connectivity (mDNS
-discovery, GossipSub mesh) has not been verified end-to-end — see
+that were easiest to get wrong. Sync between two nodes is tested on one
+machine; two physical devices and connections over the internet are not — see
 [Known issues](#known-issues) before relying on it.
 
 ---
@@ -74,6 +74,7 @@ edge (see the workflow's comments).
 │  crypto.py      Ed25519 + SecretBox (pynacl)    │
 │  storage.py     SQLite + CRDT merge             │
 │  network.py     libp2p GossipSub + delta sync   │
+│  discovery.py   Finding peers: mDNS, DHT, UPnP  │
 │  currency.py    Exchange rate fetching          │
 │  config_manager.py  JSON config, platform paths │
 └─────────────────────────────────────────────────┘
@@ -83,9 +84,36 @@ edge (see the workflow's comments).
 
 - Each device runs a full libp2p node
 - mDNS for local network discovery (no router config needed)
+- Optional: discovery over the internet (see below)
+- Manual connect by `IP:port` where neither works
 - GossipSub for real-time sync
 - Delta history sync on peer connect (Lamport-clock based)
 - SQLite as local CRDT store — last-writer-wins with Lamport clocks
+
+### Finding other members
+
+**Local network (always on).** Each device announces its addresses via mDNS,
+tagged with a hash of the group's topic, and connects to devices of the same
+group. The app listens on TCP port 8000 or, if that is in use, the next free
+one, so several instances can run on one machine.
+
+**Manually.** "Connect to peer" takes the `IP:port` shown in the same dialog on
+the other device. The peer id is optional; it is read from the handshake. If a
+firewall is active, allow incoming TCP on that port.
+
+**Internet (off by default, in the settings).** Devices meet in the public
+IPFS DHT under a key derived from the secret group key, so outsiders can't
+look the group up. Note that this
+- publishes the device's IP address to DHT nodes (strangers' computers),
+- asks the router via UPnP to forward the port,
+- needs at least one member who is reachable from the internet: through UPnP,
+  a manual port forwarding of the same port, or a public IPv6 address. There
+  is no relay and no hole punching, so two devices that are both behind
+  carrier-grade NAT (typical for mobile networks) can't connect.
+
+Finding each other takes about a minute.
+
+Only devices in the same group count as peers.
 
 ### Amounts
 
@@ -312,25 +340,15 @@ write with whatever Lamport clock it carries.
 - Records created before ids were bound to their author (plain UUIDs) stay
   visible on the device that has them, but other devices refuse them, even
   after editing. Delete and re-create them if they should sync.
-- **P2P sync between two devices is not end-to-end tested.** The libp2p
-  version this project actually installs (0.6.0) is a large jump from what
-  used to be pinned (`>=0.1.5`), with breaking API changes (`GossipSub()`
-  argument requirements, `IHost.run()` and `Pubsub.run()` both becoming
-  async context managers that must be driven via
-  `libp2p.tools.async_service.background_trio_service`, not called
-  directly). A single running instance has been smoke-tested end-to-end
-  (host starts, listens, discovers and connects to real peers via mDNS and
-  bootstrap), which caught and fixed two crash bugs that made the P2P
-  thread fail immediately on every previous run. Full two-device GossipSub
-  sync (actually exchanging expenses/settlements) has still not been
-  exercised in this environment — test with two real instances before
-  trusting sync in practice. See
+- **Not tested yet: two physical devices, and a connection over the
+  internet.** History sync, live updates, file transfer, mDNS and connecting
+  by `IP:port` are tested between nodes on one machine, and announcing/finding
+  a device in the public DHT works. See
   [`docs/manual-p2p-test-checklist.md`](docs/manual-p2p-test-checklist.md)
-  for a checklist to work through when doing that.
+  for a checklist to work through with two devices.
+- A device gets a new peer id on every start. Others find it again through
+  discovery; after a manual connect, connect again.
+- Groups from very old versions (password instead of key) can't be opened.
 - Camera QR scanning depends on `opencv-python`; if it's not installed the
   "Scan camera" button is simply hidden (falls back to image-file import or
   pasting the base64 text).
-- `AddMemberDialog` (gui.py) is defined but has no call site anywhere in the
-  app — there's no menu item or button that opens it. Its own logic is
-  tested in isolation, but it's not reachable from the running UI.
-
