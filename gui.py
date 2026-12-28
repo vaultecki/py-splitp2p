@@ -888,6 +888,12 @@ class App(tk.Tk):
                     "identity on two devices?",
                 )
 
+    def why_file_is_missing(self) -> str:
+        status = self.network.status(self.view.info.id) if self.network and self.view else None
+        if status and status.peers and status.relayed == len(status.peers):
+            return "waiting for a direct connection"
+        return "waiting for another device"
+
     def _show_sync_status(self) -> None:
         """What the network does for the open group."""
         network = self.network
@@ -899,9 +905,10 @@ class App(tk.Tk):
         status = network.status(self.view.info.id) if self.view else sync.GroupStatus()
         n = len(status.peers)
         self._net_dot.configure(fg=GREEN if n else AMBER)
-        self._net_label.configure(
-            text=f"{n} device{'s' if n != 1 else ''}" if n else "searching", fg=FG_MUTED
-        )
+        devices = f"{n} device{'s' if n != 1 else ''}"
+        if status.relayed:
+            devices += " via relay" if status.relayed == n else f", {status.relayed} via relay"
+        self._net_label.configure(text=devices if n else "searching", fg=FG_MUTED)
         if self._syncing:
             self._sync_label.configure(text="Syncing...", fg=AMBER)
             return
@@ -1063,7 +1070,8 @@ class SettingsDialog(Dialog):
             frame,
             "Uses the public IPFS network. It publishes this device's IP address under a "
             "key only group members can compute, and asks your router to open a port. "
-            "At least one member must be reachable from the internet.",
+            "If two devices can't reach each other directly, their encrypted connection runs "
+            "through a relay of that network, which passes on entries but no receipts.",
             fg=FG_DIM,
             font=FONT_SMALL,
             justify="left",

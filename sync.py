@@ -13,6 +13,10 @@ records (Hello). If they differ, each asks for a summary of the other's records
 (GetSummary) and fetches what is newer there (GetRecords). New records are also
 pushed to all connected devices at once (PushRecords). Peers are identified by
 the bytes of their peer id.
+
+Public relays cut a connection after about 128 KiB. So over them messages with
+records are small, which saves what has arrived so far, and files wait for a
+direct connection.
 """
 
 from __future__ import annotations
@@ -66,6 +70,7 @@ MAX_EARLY_IN_FLIGHT = 4  # until the peer accepted a greeting
 MAX_QUEUED = 64
 MAX_SUMMARY = 32 * 1024
 MAX_ENVELOPES = 1024 * 1024
+MAX_RELAYED_ENVELOPES = 32 * 1024
 MAX_SUMMARY_ENTRIES = 50_000  # a group cannot hold more
 MAX_REMEMBERED = 10_000
 MAX_DOWNLOADS = 2
@@ -146,6 +151,7 @@ class GroupStatus:
     # Connected devices of the group and the member behind each, if proven
     peers: tuple[tuple[bytes, bytes | None], ...] = ()
     last_sync: int | None = None  # unix ms, when two devices were last equal
+    relayed: int = 0  # how many of them are only connected through a relay
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +213,7 @@ class _Session:
 @dataclass
 class _Peer:
     since: float
+    relayed: bool = False
     greeted: bool = False  # it sent a valid greeting
     accepted: bool = False  # it answered an own greeting, so it accepts more
     sessions: dict[bytes, _Session] = field(default_factory=dict)
@@ -272,10 +279,25 @@ class Sync:
         """Whether the peer has shown that it is in a common group."""
         return peer in self._peers and self._peers[peer].greeted
 
-    def connected(self, now: float, peer: bytes) -> None:
-        self._peers.setdefault(peer, _Peer(since=now))
+    def connected(self, now: float, peer: bytes, relayed: bool = False) -> None:
+        self._peers.setdefault(peer, _Peer(since=now)).relayed = relayed
         for group in list(self._groups):
             self._hello(now, peer, group)
+
+    def is_relayed(self, peer: bytes) -> bool:
+        return peer in self._peers and self._peers[peer].relayed
+
+    def set_relayed(self, peer: bytes, relayed: bool) -> None:
+        """Whether a connected peer can only be reached through a relay now."""
+        state = self._peers.get(peer)
+        if state is None or state.relayed == relayed:
+            return
+        state.relayed = relayed
+        # Asking for a file while the peer still saw a relay may have failed
+        self._not_before = {k: t for k, t in self._not_before.items() if k[0] != peer}
+        for group, session in state.sessions.items():
+            if session.active:
+                self._actions.append(PeersChanged(group))
 
     def disconnected(self, now: float, peer: bytes) -> None:
         self._pending = {t: p for t, p in self._pending.items() if p.peer != peer}
@@ -384,9 +406,11 @@ class Sync:
     def status(self, group: bytes) -> GroupStatus:
         sessions = [(i, p.sessions.get(group)) for i, p in self._peers.items()]
         state = self._groups.get(group)
+        peers = tuple((i, s.member) for i, s in sessions if s and s.active)
         return GroupStatus(
-            tuple((i, s.member) for i, s in sessions if s and s.active),
+            peers,
             state.last_sync if state else None,
+            sum(self._peers[i].relayed for i, _ in peers),
         )
 
     # ------------------------------------------------------------------
@@ -447,9 +471,14 @@ class Sync:
         """To all devices of the group except `sender`."""
         sessions = [(i, p.sessions.get(group)) for i, p in self._peers.items() if i != sender]
         targets = [i for i, s in sessions if s and s.active]
-        for part in _split_by_size(envelopes) if targets else []:
-            for peer in targets:
-                self._send(now, peer, group, PushRecords(part))
+        for limit in {self._max_envelopes(peer) for peer in targets}:
+            for part in _split_by_size(envelopes, limit):
+                for peer in targets:
+                    if self._max_envelopes(peer) == limit:
+                        self._send(now, peer, group, PushRecords(part))
+
+    def _max_envelopes(self, peer: bytes) -> int:
+        return MAX_RELAYED_ENVELOPES if self.is_relayed(peer) else MAX_ENVELOPES
 
     def _send(self, now: float, peer: bytes, group: bytes, request: Request) -> None:
         state = self._peers.get(peer)
@@ -512,7 +541,9 @@ class Sync:
             case GetRecords():
                 with self._store.lock:
                     state = self._state(group)
-                    return Records(_requested(state, request)) if state else None
+                    if state is None:
+                        return None
+                    return Records(_requested(state, request, self._max_envelopes(peer)))
             case PushRecords():
                 outcomes = self._merge(now, group, peer, request.envelopes)
                 if outcomes is None:
@@ -521,7 +552,7 @@ class Sync:
                 known = sum(o in (Outcome.KNOWN, Outcome.STALE) for o in outcomes)
                 return PushAck(new, known, len(outcomes) - new - known)
             case GetBlob():
-                return self._read_file(group, request)
+                return NotFound() if self.is_relayed(peer) else self._read_file(group, request)
 
     def _greeted(self, now: float, peer: bytes, group: bytes, hello: Hello) -> bool:
         """A greeting, as request or response. False if the proof is wrong."""
@@ -727,7 +758,7 @@ class Sync:
                     continue
                 for peer, state in self._peers.items():
                     session = state.sessions.get(group)
-                    ready = session and session.active and state.accepted
+                    ready = session and session.active and state.accepted and not state.relayed
                     if ready and self._not_before.get((peer, file_hash), 0) <= now:
                         self._downloads[file_hash] = peer
                         self._next_piece(now, peer, group, file_hash)
@@ -746,15 +777,17 @@ class Sync:
             try:
                 self._files.append(file.hash, request.offset, response.data)
                 if self._files.received(file.hash) < file.size:
-                    self._next_piece(now, peer, group, file.hash)
-                    return
-                if self._files.finish(file):
+                    if not self.is_relayed(peer):
+                        self._next_piece(now, peer, group, file.hash)
+                        return
+                elif self._files.finish(file):
                     for known in self._groups.values():
                         known.missing = None  # another group may have named it, too
                     self._downloads.pop(file.hash, None)
                     self._actions.append(FileReceived(group, file.hash))
                     return
-                logger.warning("A received file was damaged")
+                else:
+                    logger.warning("A received file was damaged")
             except OSError as e:
                 logger.error("Cannot store a received file: %s", e)
         # Another peer may have it, or this one later
@@ -767,20 +800,20 @@ class Sync:
 # ---------------------------------------------------------------------------
 
 
-def _split_by_size(envelopes: Iterable[bytes]) -> list[list[bytes]]:
-    """Parts of at most MAX_ENVELOPES bytes; a larger envelope goes alone."""
+def _split_by_size(envelopes: Iterable[bytes], limit: int) -> list[list[bytes]]:
+    """Parts of at most `limit` bytes; a larger envelope goes alone."""
     parts: list[list[bytes]] = []
     size = 0
     for envelope in envelopes:
         size += len(envelope)
-        if not parts or size > MAX_ENVELOPES:
+        if not parts or size > limit:
             parts.append([])
             size = len(envelope)
         parts[-1].append(envelope)
     return parts
 
 
-def _requested(state: GroupState, request: GetRecords) -> list[bytes]:
+def _requested(state: GroupState, request: GetRecords, limit: int) -> list[bytes]:
     """As much as fits into one response; the peer asks again for the rest."""
     envelopes: list[bytes] = []
     size = 0
@@ -791,7 +824,7 @@ def _requested(state: GroupState, request: GetRecords) -> list[bytes]:
                 continue
             envelope = record.to_envelope()
             size += len(envelope)
-            if size > MAX_ENVELOPES and envelopes:
+            if size > limit and envelopes:
                 return envelopes
             envelopes.append(envelope)
     return envelopes

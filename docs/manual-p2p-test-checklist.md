@@ -46,9 +46,13 @@ only one machine is available — see "Single-machine variant" at the bottom).
       expenses, payments and members come back.
 - [ ] Internet: put one device on another network (e.g. phone hotspot), enable
       "Find group members over the internet" on both. Within a few minutes
-      they connect. `splitp2p.log` says whether a device is reachable
-      ("Reachable from the internet at" / "has no public address"); at least
-      one must be.
+      they connect, perhaps "via relay" at first. `splitp2p.log` shows how:
+      "Reachable through the relay", "Connected to ... through a relay",
+      "is now connected directly".
+- [ ] Internet, connected via relay: an expense arrives, its receipt stays at
+      "waiting for a direct connection". Back in the same WLAN it arrives.
+- [ ] Internet: note whether the connection becomes direct (home network with
+      hotspot, two home networks, two hotspots) and how long finding took.
 
 ## Core sync
 

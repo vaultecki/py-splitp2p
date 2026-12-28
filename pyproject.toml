@@ -11,8 +11,8 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "pynacl>=1.5",          # Ed25519 signatures, XChaCha20-Poly1305
-    "libp2p>=0.6.0,<0.7",   # Connections, DHT, UPnP. network.py and discovery.py use
-                            # non-public parts of 0.6, so check them before upgrading.
+    "libp2p>=0.8.3,<0.9",   # Connections, DHT, UPnP. network.py, discovery.py, relay.py use
+                            # non-public parts of 0.8, so check them before upgrading.
     "multiaddr>=0.0.9",     # peer addresses, resolving the IPFS bootstrap nodes
     "qrcode[pil]>=7.4",     # QR code display (requires Pillow)
     "opencv-python>=4.8",   # QR code scanning via camera or image file
@@ -49,6 +49,7 @@ py-modules = [
     "messages",
     "network",
     "records",
+    "relay",
     "reports",
     "state",
     "storage",

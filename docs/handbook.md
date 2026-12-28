@@ -91,6 +91,7 @@ Wi-Fi and sync at once. The top of the window shows the state:
 | offline | The network isn't running |
 | searching | No device of this group is connected |
 | 1 device, 2 devices, … | Connected with this many devices of the group |
+| … via relay | Connected through the internet, but not directly: receipts have to wait |
 
 A green dot next to a member's name means that this person's device is
 connected.
@@ -103,10 +104,13 @@ other subnet), open "Connect" on both and enter the address shown on one device
 on the other. For a connection with the Rust version, use the full address.
 
 **Over the internet.** Switch on "Find group members over the internet" in the
-settings of both devices. Finding each other can take a few minutes. At least
-one device must be reachable from the internet, so two phones' hotspots usually
-won't work. Your IP address becomes visible to strangers' computers in the
-public IPFS network, but not which group you are in or what it contains.
+settings of both devices. Finding each other can take a few minutes. If the
+devices can't reach each other directly, they use a relay, a stranger's computer
+in the public IPFS network ("via relay" at the top). It passes on expenses,
+payments and comments, but no receipts: these wait for a direct connection, for
+example in the same WLAN. Many entries at once can take a while. Your IP address
+becomes visible to computers in that network, but not which group you are in or
+what it contains.
 
 ## Charts, export and log
 
@@ -156,12 +160,13 @@ IP addresses, so look through it before you publish it.
 
 ## Known limitations
 
-- Two physical devices and connections over the internet have not been tested
-  yet, see the [checklist](manual-p2p-test-checklist.md).
+- Two physical devices in different networks have not been tested yet, see the [checklist](manual-p2p-test-checklist.md).
 - Members can't be removed from a group.
 - Groups of versions before the common format with Rust can't be taken over. The
   app leaves the old database untouched and starts a new one next to it
   (`splitp2p-v2.db`).
 - The database and the private key are not encrypted on your device.
-- Connections use TCP only. There are no relays, so two devices that are both
-  behind the shared address of a mobile network can't connect.
+- Connections use TCP only. Between two mobile networks there is often no direct
+  connection, so receipts are not transferred there.
+- Relays are run by volunteers. If none can be found, devices only connect in the
+  local network, by address, or if one is reachable from the internet.

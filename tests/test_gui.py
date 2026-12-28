@@ -787,11 +787,12 @@ class FakeNetwork:
     def __init__(self, *_args, **options) -> None:
         self.options = options
         self.peers: tuple[tuple[bytes, bytes | None], ...] = ()
+        self.relayed = 0
         self.sent: list = []
         self.connected: list = []
 
     def status(self, _group):
-        return sync.GroupStatus(self.peers, 1_000 if self.peers else None)
+        return sync.GroupStatus(self.peers, 1_000 if self.peers else None, self.relayed)
 
     def created(self, record):
         self.sent.append(record)
@@ -817,6 +818,19 @@ def network(app, group):
     app.network = FakeNetwork()
     app._show_sync_status()
     return app.network
+
+
+def test_relayed_devices_are_told_apart(app, network, ben):
+    assert app.why_file_is_missing() == "waiting for another device"
+    network.peers = ((b"peer", ben.me),)
+    network.relayed = 1
+    app._show_sync_status()
+    assert app._net_label.cget("text") == "1 device via relay"
+    assert app.why_file_is_missing() == "waiting for a direct connection"
+    network.peers += ((b"other", None),)
+    app._show_sync_status()
+    assert app._net_label.cget("text") == "2 devices, 1 via relay"
+    assert app.why_file_is_missing() == "waiting for another device"
 
 
 def test_sync_status(app, network, group, ben):

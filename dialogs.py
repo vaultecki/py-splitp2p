@@ -1242,7 +1242,7 @@ class DetailWindow(tk.Toplevel):
                 available = self.app.files.has(file.hash)
                 button = ghost(
                     frame,
-                    _file_text(file) + ("" if available else "  waiting for another device"),
+                    _file_text(file) + ("" if available else f"  {self.app.why_file_is_missing()}"),
                     partial(show_attachment, self, self.app.files, file),
                     fg=BLUE if available else FG_DIM,
                 )
