@@ -26,18 +26,26 @@ Wire format for synced records:
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
+import ipaddress
 import json
 import logging
+import os
 import queue as _queue
 import re
+import socket
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from libp2p.abc import IHost, ISubscriptionAPI
+    from libp2p.peer.peerinfo import PeerInfo
+    from libp2p.pubsub.gossipsub import GossipSub
     from libp2p.pubsub.pubsub import Pubsub
+
+    from models import User
 
 logger = logging.getLogger(__name__)
 
@@ -50,13 +58,10 @@ P2P_PORT = 8000
 DOWNLOAD_RETRIES = 3
 RETRY_BACKOFF = (1, 3, 7)
 
-IPFS_BOOTSTRAP = [
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
-]
-
+PORT_ATTEMPTS = 20  # neighbouring ports to try before letting the OS choose
+CONNECT_TIMEOUT = 6  # per address
+RECONNECT_ATTEMPTS = 40
+RECONNECT_INTERVAL = 15
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -87,22 +92,91 @@ async def _read_line(stream) -> bytes:
             raise ValueError("history request too large")
 
 
+def _port_is_free(port: int) -> bool:
+    for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue  # no IPv6 on this system
+        with sock:
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            if os.name == "posix":  # elsewhere it would allow sharing a used port
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+            except OSError as e:
+                if e.errno == errno.EADDRNOTAVAIL:
+                    continue  # IPv6 switched off
+                return False
+    return True
+
+
+def pick_port(preferred: int = P2P_PORT) -> int:
+    """The preferred port or the next free one, so several instances can run."""
+    for port in range(preferred, preferred + PORT_ATTEMPTS):
+        if _port_is_free(port):
+            return port
+    with socket.socket() as sock:
+        sock.bind(("0.0.0.0", 0))
+        return sock.getsockname()[1]
+
+
 def _build_listen_addrs(port: int) -> list:
     import multiaddr as _ma
 
     addrs = [_ma.Multiaddr(f"/ip4/0.0.0.0/tcp/{port}")]
-    with contextlib.suppress(Exception):
+    if socket.has_ipv6:
         addrs.append(_ma.Multiaddr(f"/ip6/::/tcp/{port}"))
-    try:
-        from libp2p.utils.address_validation import get_available_interfaces
-
-        seen = {str(a) for a in addrs}
-        for a in get_available_interfaces(port):
-            if str(a) not in seen:
-                addrs.append(a)
-    except Exception:
-        pass
     return addrs
+
+
+def parse_peer_address(text: str) -> str:
+    """
+    Turns what the user typed into a multiaddr string. Accepts "1.2.3.4:8000",
+    "[2001:db8::1]:8000" and multiaddrs with or without a peer id.
+    Raises ValueError for anything else.
+    """
+    import multiaddr as _ma
+
+    text = text.strip()
+    if not text.startswith("/"):
+        host, sep, port = text.rpartition(":")
+        bracketed = host.startswith("[") and host.endswith("]")
+        try:
+            ip = ipaddress.ip_address(host[1:-1] if bracketed else host)
+            valid = bool(sep) and bracketed == (ip.version == 6) and 0 < int(port) < 65536
+        except ValueError:
+            valid = False
+        if not valid or getattr(ip, "scope_id", None):
+            raise ValueError(f"not an IP:port address: {text!r}")
+        text = f"/ip{ip.version}/{ip}/tcp/{int(port)}"
+    try:
+        addr = _ma.Multiaddr(text)
+        names = [p.name for p in addr.protocols()]
+    except Exception as e:
+        raise ValueError(f"not a valid multiaddr: {text!r}") from e
+    if names[:2] not in (["ip4", "tcp"], ["ip6", "tcp"]) or names[2:] not in ([], ["p2p"]):
+        raise ValueError("only /ip4|ip6/.../tcp/...[/p2p/...] addresses are supported")
+    return str(addr)
+
+
+_ACTUAL_PEER_ID_RE = re.compile(r"remote_peer_id_from_pubkey=(\w+)")
+
+
+def _peer_id_from_handshake_error(error: BaseException) -> str | None:
+    """Finds the real peer id in a failed dial (see P2PNetwork._ask_peer_id)."""
+    todo: list = [error]
+    seen: set[int] = set()
+    while todo:
+        exc = todo.pop()
+        if exc is None or id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if match := _ACTUAL_PEER_ID_RE.search(str(exc)):
+            return match.group(1)
+        todo += [exc.__cause__, exc.__context__, *getattr(exc, "exceptions", ())]
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +218,9 @@ class NetworkCallbacks:
     def on_history_synced(self, counts: dict) -> None:
         pass
 
+    def on_connect_result(self, address: str, error: str) -> None:
+        """Result of connect_to_peer(); error is empty on success."""
+
 
 # ---------------------------------------------------------------------------
 # P2PNetwork
@@ -158,27 +235,30 @@ class P2PNetwork:
         callbacks: NetworkCallbacks,
         db=None,
         group_id: str = "",
+        internet_discovery: bool = False,
     ):
         self.callbacks = callbacks
         self._group_key = group_key  # 32-byte SecretBox key
         self.topic_id = f"splitp2p-{topic_id}"
         self._db = db  # sqlite3 connection for history sync
         self._group_id = group_id  # for storage queries
-        self._own_pubkey = ""
-        self._own_name = ""
-        self._own_joined_at = 0
+        self._own_user: User | None = None
+        self._internet_discovery = internet_discovery
+        self._port = 0
         self._host: IHost | None = None
         self._pubsub: Pubsub | None = None
+        self._router: GossipSub | None = None
         self._sub: ISubscriptionAPI | None = None
         self._running = False
-        self._peers: set[str] = set()
+        self._peers: set[str] = set()  # connected members of this group
+        self._known_addrs: dict[str, list] = {}  # group peers' addresses, for reconnecting
+        self._dialing: set[str] = set()
         self._cmd_queue: _queue.SimpleQueue[dict] = _queue.SimpleQueue()
         logger.info("Topic ID set: %s", self.topic_id)
 
-    def set_own_identity(self, pubkey: str, display_name: str, joined_at: int) -> None:
-        self._own_pubkey = pubkey
-        self._own_name = display_name
-        self._own_joined_at = joined_at
+    def set_own_user(self, user: User) -> None:
+        """The own (signed) member record, announced to every peer that connects."""
+        self._own_user = user
 
     def set_db(self, db, group_id: str) -> None:
         """Set DB connection and group_id for history sync handlers."""
@@ -212,6 +292,7 @@ class P2PNetwork:
             return
         assert self._host is not None
         assert self._pubsub is not None
+        assert self._router is not None
         try:
             from libp2p.tools.async_service import background_trio_service
 
@@ -222,16 +303,30 @@ class P2PNetwork:
             # nursery.start_soon(self._pubsub.run) leaves self._pubsub._manager
             # unset -> AttributeError as soon as it tries to schedule a task).
             async with self._host.run(listen_addrs):
+                if not self._host.get_addrs():
+                    raise OSError(f"cannot listen on port {self._port}")
                 await self._finish_start_node()
-                async with background_trio_service(self._pubsub), trio.open_nursery() as nursery:
+                # Pubsub doesn't start its router: without the router's own
+                # heartbeat no peer ever gets into the mesh, so nothing that
+                # is published would leave this device.
+                async with (
+                    background_trio_service(self._pubsub),
+                    background_trio_service(self._router),
+                    trio.open_nursery() as nursery,
+                ):
                     nursery.start_soon(self._receive_loop)
-                    nursery.start_soon(self._cmd_loop)
                     nursery.start_soon(self._peer_poll_loop)
-                    nursery.start_soon(self._bootstrap)
+                    nursery.start_soon(self._reconnect_loop)
+                    nursery.start_soon(self._lan_discovery)
+                    if self._internet_discovery:
+                        nursery.start_soon(self._run_internet_discovery)
                     nursery.start_soon(self._cleanup_stale_tmp)
+                    await self._cmd_loop()  # returns on "stop"
+                    nursery.cancel_scope.cancel()
         except Exception as e:
             logger.error("P2P nursery error: %s", e)
         finally:
+            self._running = False
             self.callbacks.on_status_changed(False, "")
 
     def _create_node(self) -> list:
@@ -242,21 +337,24 @@ class P2PNetwork:
         from libp2p.pubsub.gossipsub import PROTOCOL_ID_V11, GossipSub
         from libp2p.pubsub.pubsub import Pubsub
 
-        listen_addrs = _build_listen_addrs(P2P_PORT)
-        key_pair = create_new_key_pair()
-
-        try:
-            self._host = new_host(key_pair=key_pair, listen_addrs=listen_addrs, enable_mDNS=True)
-            logger.info("new_host() with built-in mDNS")
-        except TypeError:
-            self._host = new_host(key_pair=key_pair, listen_addrs=listen_addrs)
-            logger.info("new_host() without mDNS arg")
+        self._port = pick_port()
+        listen_addrs = _build_listen_addrs(self._port)
+        self._host = new_host(key_pair=create_new_key_pair(), listen_addrs=listen_addrs)
 
         self._host.set_stream_handler(TProtocol(FILE_PROTOCOL), self._file_serve_handler)
         self._host.set_stream_handler(TProtocol(HISTORY_PROTOCOL), self._history_serve_handler)
 
-        # Standard GossipSub v1.1 mesh parameters (degree=6, low=4, high=12)
-        gossipsub = GossipSub(protocols=[PROTOCOL_ID_V11], degree=6, degree_low=4, degree_high=12)
+        # Standard GossipSub v1.1 parameters. The heartbeat adds new peers to the
+        # mesh; with the library's default of 120 s they'd get no live updates
+        # for up to two minutes after connecting.
+        gossipsub = GossipSub(
+            protocols=[PROTOCOL_ID_V11],
+            degree=6,
+            degree_low=4,
+            degree_high=12,
+            heartbeat_interval=1,
+        )
+        self._router = gossipsub
         self._pubsub = Pubsub(self._host, gossipsub)
         return listen_addrs
 
@@ -274,60 +372,101 @@ class P2PNetwork:
         self._sub = await self._pubsub.subscribe(self.topic_id)
         self.callbacks.on_status_changed(True, peer_id)
 
-    async def _bootstrap(self) -> None:
+    # ------------------------------------------------------------------
+    # Finding and connecting peers
+    # ------------------------------------------------------------------
+
+    def _on_peer_found(self, info: PeerInfo) -> None:
+        """A discovery found a possible group member. Called from any thread."""
+        self._cmd_queue.put({"cmd": "dial", "info": info})
+
+    async def _lan_discovery(self) -> None:
         import trio
 
+        from discovery import LanDiscovery
+
         assert self._host is not None
-
-        await trio.sleep(3)
-        reached = 0
-        for addr in IPFS_BOOTSTRAP:
-            try:
-                import multiaddr as _ma
-                from libp2p.peer.peerinfo import info_from_p2p_addr
-
-                ma = _ma.Multiaddr(addr)
-                info = info_from_p2p_addr(ma)
-                with trio.move_on_after(5):
-                    await self._host.connect(info)
-                    reached += 1
-            except Exception as e:
-                logger.debug("Bootstrap %s failed: %s", addr[-30:], e)
-        logger.info("Bootstrap: %d/%d nodes reached", reached, len(IPFS_BOOTSTRAP))
-        self._setup_extras()
-
-    def _setup_extras(self) -> None:
+        lan = LanDiscovery(str(self._host.get_id()), self._port, self.topic_id, self._on_peer_found)
         try:
-            import libp2p.discovery.mdns as _mdns
+            await trio.to_thread.run_sync(lan.start)
+            await trio.sleep_forever()
+        except Exception as e:
+            logger.warning("mDNS discovery not available: %s", e)
+        finally:
+            with trio.CancelScope(deadline=trio.current_time() + 5, shield=True):
+                await trio.to_thread.run_sync(lan.stop, abandon_on_cancel=True)  # type: ignore[call-arg]
 
-            _mdns.setup_mdns(self._host, self.topic_id)  # type: ignore[attr-defined]
-        except Exception:
-            logger.debug(
-                "libp2p.discovery.mdns not available - "
-                "mDNS disabled (already using built-in or not supported)"
-            )
+    async def _run_internet_discovery(self) -> None:
+        from discovery import InternetDiscovery, group_dht_key
+
+        assert self._host is not None
         try:
-            import libp2p.kademlia as _kad
+            key = group_dht_key(self._group_key, self.topic_id)
+            await InternetDiscovery(
+                self._host, self._port, key, self._on_peer_found, lambda: not self._peers
+            ).run()
+        except Exception as e:
+            logger.error("Internet discovery stopped: %s", repr(e))
 
-            _kad.setup_dht(self._host)
-        except Exception:
-            logger.debug("libp2p.kademlia not available - DHT skipped")
+    async def _dial(self, info: PeerInfo) -> bool:
+        """Connects to a peer, trying its addresses one by one."""
+        import trio
+        from libp2p.peer.peerinfo import PeerInfo
+
+        assert self._host is not None
+        pid = str(info.peer_id)
+        if info.peer_id == self._host.get_id() or pid in self._dialing:
+            return False
+        self._dialing.add(pid)
         try:
-            import libp2p.autonat as _nat
+            for addr in info.addrs:
+                if info.peer_id in self._host.get_connected_peers():
+                    break
+                with trio.move_on_after(CONNECT_TIMEOUT):
+                    try:
+                        self._host.get_peerstore().clear_addrs(info.peer_id)
+                        await self._host.connect(PeerInfo(info.peer_id, [addr]))
+                        self._known_addrs[pid] = [
+                            addr,
+                            *(a for a in info.addrs if a != addr),
+                        ]
+                        logger.info("Connected to %s at %s", pid[:20], addr)
+                    except Exception as e:
+                        logger.debug("Cannot connect to %s at %s: %s", pid[:20], addr, e)
+            return info.peer_id in self._host.get_connected_peers()
+        finally:
+            self._dialing.discard(pid)
 
-            _nat.setup_autonat(self._host)
-        except Exception:
-            logger.debug("libp2p.autonat not available - AutoNAT skipped")
-        try:
-            import libp2p.relay as _relay
+    async def _reconnect_loop(self) -> None:
+        """Gets group peers back after a lost connection."""
+        import trio
+        from libp2p.peer.id import ID
+        from libp2p.peer.peerinfo import PeerInfo
 
-            _relay.setup_circuit_relay_v2(self._host)  # type: ignore[attr-defined]
-        except Exception:
-            logger.debug("Circuit Relay v2 not available")
+        failed: dict[str, int] = {}
+        while True:
+            await trio.sleep(RECONNECT_INTERVAL)
+            for pid, addrs in list(self._known_addrs.items()):
+                if pid in self._peers:
+                    failed.pop(pid, None)
+                elif not await self._dial(PeerInfo(ID.from_base58(pid), addrs)):
+                    failed[pid] = failed.get(pid, 0) + 1
+                    if failed[pid] >= RECONNECT_ATTEMPTS:
+                        # A restarted app has a new peer id and never comes back
+                        self._known_addrs.pop(pid, None)
+                        failed.pop(pid)
 
     # ------------------------------------------------------------------
     # Peer poll loop
     # ------------------------------------------------------------------
+
+    def _connected_group_peers(self) -> set[str]:
+        """Connected peers subscribed to our topic; DHT nodes and members of
+        other groups don't count."""
+        assert self._host is not None
+        assert self._pubsub is not None
+        members = self._pubsub.peer_topics.get(self.topic_id, set())
+        return {str(pid) for pid in self._host.get_connected_peers() if pid in members}
 
     async def _peer_poll_loop(self) -> None:
         import trio
@@ -337,31 +476,16 @@ class P2PNetwork:
         while self._running:
             await trio.sleep(2)
             try:
-                current: set[str] = set()
-                for pid in self._host.get_peerstore().peer_ids():
-                    pid_str = str(pid)
-                    if pid_str != str(self._host.get_id()):
-                        current.add(pid_str)
+                current = self._connected_group_peers()
 
-                new_peers = current - self._peers
-                gone_peers = self._peers - current
-
-                if new_peers:
-                    logger.debug(
-                        "Poll: %d known, %d new, %d gone",
-                        len(current),
-                        len(new_peers),
-                        len(gone_peers),
-                    )
-
-                for pid_str in new_peers:
+                for pid_str in current - self._peers:
                     self._peers.add(pid_str)
                     self.callbacks.on_peer_connected(pid_str)
                     self._cmd_queue.put({"cmd": "req_history_from", "peer_id": pid_str})
                     self._cmd_queue.put({"cmd": "announce_member"})
                     logger.info("Group peer connected: %s", pid_str[:20])
 
-                for pid_str in gone_peers:
+                for pid_str in self._peers - current:
                     self._peers.discard(pid_str)
                     self.callbacks.on_peer_disconnected(pid_str)
                     logger.info("Group peer disconnected: %s", pid_str[:20])
@@ -542,7 +666,7 @@ class P2PNetwork:
                         nursery.start_soon(self._request_history, cmd["peer_id"])
 
                     elif cmd["cmd"] == "announce_member":
-                        if self._own_pubkey and self._pubsub:
+                        if self._own_user and self._pubsub:
                             nursery.start_soon(self._publish_user_announce)
 
                     elif cmd["cmd"] == "req_history_all":
@@ -555,11 +679,15 @@ class P2PNetwork:
                     elif cmd["cmd"] == "connect":
                         nursery.start_soon(self._connect_addr, cmd["addr"])
 
+                    elif cmd["cmd"] == "dial":
+                        nursery.start_soon(self._dial, cmd["info"])
+
                 except _queue.Empty:
                     await trio.sleep(0.05)
                 except Exception as e:
                     logger.error("Command loop error: %s", e)
                     await trio.sleep(0.1)
+            nursery.cancel_scope.cancel()
 
     # ------------------------------------------------------------------
     # GossipSub — publish
@@ -598,38 +726,19 @@ class P2PNetwork:
 
     async def _publish_user_announce(self) -> None:
         """User announce is plaintext + Ed25519 signed (not SecretBox encrypted)."""
-        from config_manager import ConfigManager
-        from models import User
-
         assert self._pubsub is not None
+        user = self._own_user
+        if user is None:
+            return
         try:
-            user = User.create(self._own_pubkey, self._own_name, self._group_id)
-            cfg_path = ConfigManager("SplitP2P", "config.json").config_file
-            import json as _j
-
-            with cfg_path.open() as f:
-                raw_key = _j.load(f).get("private_key_hex", "")
-            if raw_key:
-                from crypto import private_key_from_bytes, sign_record
-
-                sk = private_key_from_bytes(bytes.fromhex(raw_key))
-                user.signature = sign_record(user, sk)
-            pkt = json.dumps(
-                {
-                    "type": "user",
-                    "user_data": user.to_wire_dict(),
-                    "signature": user.signature,
-                }
-            ).encode()
-            await self._pubsub.publish(self.topic_id, pkt)
+            pkt = {"type": "user", "user_data": user.to_wire_dict(), "signature": user.signature}
+            await self._pubsub.publish(self.topic_id, json.dumps(pkt).encode())
         except Exception as e:
             logger.warning("User announce failed: %s", e)
 
-    def publish_member(self, pubkey: str, display_name: str, joined_at: int) -> None:
-        """Compatibility shim — triggers async user announce via cmd queue."""
-        self._own_pubkey = pubkey
-        self._own_name = display_name
-        self._own_joined_at = joined_at
+    def publish_member(self, user: User) -> None:
+        """Announces the own member record now, e.g. after changing the name."""
+        self.set_own_user(user)
         self._cmd_queue.put({"cmd": "announce_member"})
 
     # ------------------------------------------------------------------
@@ -781,27 +890,50 @@ class P2PNetwork:
     # Misc async helpers
     # ------------------------------------------------------------------
 
-    async def _connect_addr(self, addr_str: str) -> None:
+    async def _ask_peer_id(self, addr) -> str:
+        """
+        Finds out who listens at an address given without a peer id.
+
+        libp2p only dials peers whose id it knows. So we dial a made-up one:
+        the handshake fails, and the error names the id the other side proved.
+        A single attempt, since host.connect() would retry the "failure".
+        """
         import trio
+        from libp2p.crypto.secp256k1 import create_new_key_pair
+        from libp2p.peer.id import ID
 
         assert self._host is not None
+        made_up = ID.from_pubkey(create_new_key_pair().public_key)
+        swarm: Any = self._host.get_network()
         try:
-            import multiaddr as _ma
-            from libp2p.peer.peerinfo import info_from_p2p_addr
-
-            ma = _ma.Multiaddr(addr_str)
-            try:
-                peer_info = info_from_p2p_addr(ma)
-            except Exception:
-                from libp2p.peer.id import ID
-                from libp2p.peer.peerinfo import PeerInfo
-
-                peer_info = PeerInfo(ID(b""), [ma])
-            with trio.move_on_after(15):
-                await self._host.connect(peer_info)
-                logger.info("Manual connect OK: %s", addr_str[-40:])
+            with trio.fail_after(CONNECT_TIMEOUT):
+                await swarm._dial_addr_single_attempt(addr, made_up)
         except Exception as e:
-            logger.warning("Manual connect failed %s: %s", addr_str[-40:], e)
+            if peer_id := _peer_id_from_handshake_error(e):
+                return peer_id
+            raise ConnectionError("nobody answered at this address") from e
+        raise ConnectionError("the other side did not identify itself")
+
+    async def _connect_addr(self, address: str) -> None:
+        import multiaddr as _ma
+        from libp2p.peer.id import ID
+        from libp2p.peer.peerinfo import PeerInfo
+
+        assert self._host is not None
+        error = ""
+        try:
+            base, _, peer_id = parse_peer_address(address).partition("/p2p/")
+            addr = _ma.Multiaddr(base)
+            info = PeerInfo(ID.from_base58(peer_id or await self._ask_peer_id(addr)), [addr])
+            if info.peer_id == self._host.get_id():
+                error = "this is your own address"
+            elif not await self._dial(info):
+                error = "no connection possible"
+        except Exception as e:
+            error = str(e) or repr(e)
+        if error:
+            logger.warning("Manual connect to %s failed: %s", address, error)
+        self.callbacks.on_connect_result(address, error)
 
     async def _cleanup_stale_tmp(self) -> None:
         from storage import STORAGE_DIR
@@ -1159,6 +1291,11 @@ class P2PNetwork:
     @property
     def peer_id(self) -> str | None:
         return self._host.get_id().to_string() if self._host else None
+
+    @property
+    def port(self) -> int:
+        """The TCP port this node listens on (0 before it has started)."""
+        return self._port
 
     @property
     def peer_count(self) -> int:

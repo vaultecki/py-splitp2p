@@ -1,4 +1,8 @@
+import gc
 import json
+import socket
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -6,7 +10,8 @@ import trio
 
 import crypto
 import network
-from models import Expense, Settlement, Split
+import storage
+from models import Expense, Settlement, Split, User
 
 
 class DummyCallbacks(network.NetworkCallbacks):
@@ -25,14 +30,6 @@ def test_init_sets_defaults():
     assert net._pubsub is None
     assert net._running is False
     assert net._peers == set()
-
-
-def test_set_own_identity():
-    net, _ = make_network()
-    net.set_own_identity("pk1", "Alice", 1234)
-    assert net._own_pubkey == "pk1"
-    assert net._own_name == "Alice"
-    assert net._own_joined_at == 1234
 
 
 def test_set_db():
@@ -85,6 +82,7 @@ def test_publish_expense_queues_packet_when_running():
     pkt = json.loads(cmd["data"])
     assert pkt["type"] == "expense"
     decrypted = crypto.decrypt_record(bytes.fromhex(pkt["data"]), group_key, Expense)
+    assert decrypted is not None
     assert decrypted.description == "Taxi"
 
 
@@ -152,6 +150,7 @@ def test_row_to_wire_strips_is_stored_for_attachments():
     blob = net._row_to_wire(row, "attachment")
     assert blob is not None
     restored = crypto.decrypt_record(blob, group_key, Attachment)
+    assert restored is not None
     assert restored.sha256 == "deadbeef"
 
 
@@ -185,6 +184,7 @@ def test_create_node_uses_correct_gossipsub_params():
     assert gs_kwargs["degree_low"] == 4
     assert gs_kwargs["degree_high"] == 12
     assert gs_kwargs["protocols"]
+    assert gs_kwargs["heartbeat_interval"] == 1
     fake_host.set_stream_handler.assert_any_call(network.FILE_PROTOCOL, net._file_serve_handler)
     fake_host.set_stream_handler.assert_any_call(
         network.HISTORY_PROTOCOL, net._history_serve_handler
@@ -211,44 +211,171 @@ def test_finish_start_node_calls_subscribe_and_status_callback():
     assert net._sub is not None
 
 
-def test_publish_user_announce_reads_signing_key_from_config(tmp_path):
-    net, _ = make_network()
-    net.set_own_identity("pk1", "Alice", 1000)
-    net._pubsub = MagicMock()
+def _signed_user(name: str, group_id: str = "g1") -> User:
+    key = crypto.generate_private_key()
+    user = User.create(crypto.get_public_key_hex(key), name, group_id)
+    user.signature = crypto.sign_record(user, key)
+    return user
+
+
+def test_user_announce_publishes_the_signed_record():
+    net, _ = make_network(group_id="g1")
+    sent = []
 
     async def fake_publish(topic_id, data):
+        sent.append(data)
+
+    net._pubsub = MagicMock()
+    net._pubsub.publish = fake_publish
+    trio.run(net._publish_user_announce)  # no identity yet: nothing to announce
+    assert sent == []
+
+    net.set_own_user(_signed_user("Alice"))
+    trio.run(net._publish_user_announce)
+    net.callbacks = MagicMock()
+    trio.run(net._dispatch, MagicMock(data=sent[0]))
+    assert net.callbacks.on_user_received.call_args[0][0].name == "Alice"
+
+
+def test_pick_port_skips_a_port_in_use():
+    with socket.socket() as busy:
+        busy.bind(("0.0.0.0", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        assert network.pick_port(port) != port
+    assert network.pick_port(port) == port
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (" 192.168.1.42:8000 ", "/ip4/192.168.1.42/tcp/8000"),
+        ("[2001:db8::1]:8001", "/ip6/2001:db8::1/tcp/8001"),
+        ("/ip4/10.0.0.1/tcp/8000", "/ip4/10.0.0.1/tcp/8000"),
+        (
+            "/ip4/10.0.0.1/tcp/8000/p2p/16Uiu2HAmPN6nEpnyxKDcQxeXKhGtDFJjZHBTzrWvPfYpAdKFQKB1",
+            "/ip4/10.0.0.1/tcp/8000/p2p/16Uiu2HAmPN6nEpnyxKDcQxeXKhGtDFJjZHBTzrWvPfYpAdKFQKB1",
+        ),
+    ],
+)
+def test_parse_peer_address_accepts(text, expected):
+    assert network.parse_peer_address(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "192.168.1.42",
+        "192.168.1.42:0",
+        "192.168.1.42:99999",
+        "192.168.1.999:8000",
+        "2001:db8::1:8000",
+        "[fe80::1%wlan0]:8000",
+        "example.org:8000",
+        "/ip4/10.0.0.1",
+        "/ip4/10.0.0.1/udp/8000",
+        "/nonsense",
+    ],
+)
+def test_parse_peer_address_rejects(text):
+    with pytest.raises(ValueError):
+        network.parse_peer_address(text)
+
+
+# ---------------------------------------------------------------------------
+# Real nodes on the loopback interface (no mDNS, nothing leaves the machine)
+# ---------------------------------------------------------------------------
+
+
+class RecordingCallbacks(network.NetworkCallbacks):
+    def __init__(self):
+        self.online = threading.Event()
+        self.offline = threading.Event()
+        self.connect_results = []
+        self.users = []
+
+    def on_status_changed(self, online, peer_id):
+        (self.online if online else self.offline).set()
+
+    def on_connect_result(self, address, error):
+        self.connect_results.append(error)
+
+    def on_user_received(self, user):
+        self.users.append(user.name)
+
+
+def _wait_for(condition, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.fixture
+def start_node(monkeypatch, tmp_path):
+    import multiaddr
+
+    async def no_lan(self):
         pass
 
-    net._pubsub.publish = fake_publish
-
-    signing_key = crypto.generate_private_key()
-    cfg_file = tmp_path / "config.json"
-    cfg_file.write_text(
-        json.dumps({"private_key_hex": crypto.private_key_to_bytes(signing_key).hex()})
+    monkeypatch.setattr(network.P2PNetwork, "_lan_discovery", no_lan)
+    monkeypatch.setattr(
+        network,
+        "_build_listen_addrs",
+        lambda port: [multiaddr.Multiaddr(f"/ip4/127.0.0.1/tcp/{port}")],
     )
+    monkeypatch.setattr(storage, "STORAGE_DIR", str(tmp_path))
+    gc.collect()  # Tk objects of other tests must not be freed in a node's thread
+    nodes = []
 
-    fake_cfg = MagicMock()
-    fake_cfg.config_file = str(cfg_file)
+    def start(topic="topic1", name="Alice"):
+        cb = RecordingCallbacks()
+        db = storage.init_db(":memory:")
+        net = network.P2PNetwork(b"k" * 32, topic, cb, db=db, group_id="g1")
+        net.set_own_user(_signed_user(name))
+        nodes.append((net, cb))
+        net.start_in_thread()
+        assert cb.online.wait(15)
+        return net, cb
 
-    with patch("config_manager.ConfigManager", return_value=fake_cfg):
-        trio.run(net._publish_user_announce)
+    yield start
+    for net, _ in nodes:
+        net.stop()
+    for _, cb in nodes:
+        assert cb.offline.wait(15), "node did not stop"
 
-    # No exception means the (fixed) config_file attribute lookup worked.
 
+def test_connect_by_ip_and_port_only(start_node):
+    """Also: a second instance on the same machine gets its own port, and
+    nodes of other groups don't count as group peers."""
+    a, a_cb = start_node()
+    b, b_cb = start_node(name="Bob")
+    other, other_cb = start_node(topic="another-group")
+    assert len({a.port, b.port, other.port}) == 3
 
-def test_publish_user_announce_survives_missing_config(tmp_path):
-    """Even if the config file doesn't exist, the announce should not raise."""
-    net, _ = make_network()
-    net.set_own_identity("pk1", "Alice", 1000)
-    net._pubsub = MagicMock()
+    b.connect_to_peer(f"127.0.0.1:{a.port}")
+    other.connect_to_peer(f"127.0.0.1:{a.port}")
+    assert _wait_for(lambda: b_cb.connect_results and other_cb.connect_results)
+    assert b_cb.connect_results == other_cb.connect_results == [""]
+    assert _wait_for(lambda: a.peer_count and b.peer_count)
+    assert a.known_peers() == [b.peer_id]
+    assert b.known_peers() == [a.peer_id]
+    assert other.peer_count == 0
 
-    async def fake_publish(topic_id, data):
-        pass
+    # Live updates start within seconds, not at the library's 120 s heartbeat
+    def in_mesh(node, peer):
+        return any(str(p) == peer.peer_id for p in node._router.mesh.get(node.topic_id, ()))
 
-    net._pubsub.publish = fake_publish
+    assert _wait_for(lambda: in_mesh(a, b) and in_mesh(b, a), timeout=5)
 
-    fake_cfg = MagicMock()
-    fake_cfg.config_file = str(tmp_path / "does_not_exist.json")
+    # A new display name reaches connected peers right away
+    b.publish_member(_signed_user("Robert"))
+    assert _wait_for(lambda: "Robert" in a_cb.users)
 
-    with patch("config_manager.ConfigManager", return_value=fake_cfg):
-        trio.run(net._publish_user_announce)  # swallowed by the broad except + logged
+    b.connect_to_peer(f"127.0.0.1:{b.port}")
+    b.connect_to_peer(f"127.0.0.1:{network.pick_port(20000)}")
+    assert _wait_for(lambda: len(b_cb.connect_results) == 3, timeout=20)
+    assert all(b_cb.connect_results[1:])

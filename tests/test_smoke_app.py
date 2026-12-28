@@ -5,7 +5,7 @@ settlement, export, and charts -- exactly the path that several crash bugs
 SettlementDialog default collision) were only ever caught on, since none of
 those bugs are reachable through App.__new__(App)-bypassed unit tests.
 
-Starts a real P2PNetwork (real mDNS + bootstrap dialing, hits the internet)
+Starts a real P2PNetwork (real mDNS, internet discovery stays off)
 and a real currency-rate fetch, so this is excluded from the default `pytest`
 run (see addopts in pyproject.toml) and from the pre-push hook. Run it
 explicitly before relying on a release:
@@ -97,7 +97,7 @@ def test_live_app_end_to_end(tmp_path):
 
         def step_fill_expense():
             try:
-                dlg = _find_toplevel(app, "ausgabe")  # ExpenseDialog title is German
+                dlg = _find_toplevel(app, "expense")
                 if not dlg:
                     record_error("fill_expense", RuntimeError("ExpenseDialog not found"))
                     app.after(100, step_check_events)
@@ -145,7 +145,7 @@ def test_live_app_end_to_end(tmp_path):
 
         def step_fill_settlement():
             try:
-                dlg = _find_toplevel(app, "zahlung")  # SettlementDialog title is German
+                dlg = _find_toplevel(app, "payment")
                 if not dlg:
                     record_error("fill_settlement", RuntimeError("SettlementDialog not found"))
                     app.after(100, step_check_settlement)

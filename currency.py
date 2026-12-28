@@ -94,8 +94,8 @@ def fetch_rates_online(base: str) -> dict[str, float] | None:
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode())
 
-            # open.er-api.com gibt {"rates": {...}}
-            # exchangerate-api.com gibt {"rates": {...}} auch
+            # open.er-api.com returns {"rates": {...}}
+            # exchangerate-api.com returns {"rates": {...}} as well
             rates = data.get("rates") or data.get("conversion_rates")
             if rates and isinstance(rates, dict):
                 logger.info(
@@ -168,13 +168,13 @@ def rates_age_str(db: sqlite3.Connection, base: str) -> str:
     if age < 60:
         return "just now"
     if age < 3600:
-        return f"vor {age // 60}m"
+        return f"{age // 60}m ago"
     h, m = divmod(age // 60, 60)
-    return f"vor {h}h {m}m" if m else f"vor {h}h"
+    return f"{h}h {m}m ago" if m else f"{h}h ago"
 
 
 # ---------------------------------------------------------------------------
-# High-level: Kurse holen (Cache oder Online)
+# High-level: get rates (cache or online)
 # ---------------------------------------------------------------------------
 
 
@@ -215,7 +215,7 @@ def force_refresh(db: sqlite3.Connection, base: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Konvertierung
+# Conversion
 # ---------------------------------------------------------------------------
 
 
@@ -239,7 +239,7 @@ def convert(
     if fc == tc:
         return round(amount, 2)
 
-    # Direkter Kurs
+    # Cross rate
     if fc in rates and tc in rates:
         # from → base → to
         rate = rates[tc] / rates[fc]

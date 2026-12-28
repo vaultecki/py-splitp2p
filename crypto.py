@@ -185,7 +185,7 @@ def encrypt_record(record, group_key: bytes) -> bytes:
     return bytes(_box(group_key).encrypt(data))
 
 
-def decrypt_record(blob: bytes, group_key: bytes, record_type) -> object | None:
+def decrypt_record[T](blob: bytes, group_key: bytes, record_type: type[T]) -> T | None:
     """
     Decrypts a wire blob and reconstructs the record via from_wire_dict().
     Returns None on any error (wrong key, tampered data, missing fields).
@@ -193,7 +193,7 @@ def decrypt_record(blob: bytes, group_key: bytes, record_type) -> object | None:
     """
     try:
         data = _box(group_key).decrypt(blob)
-        return record_type.from_wire_dict(json.loads(data))
+        return record_type.from_wire_dict(json.loads(data))  # type: ignore[attr-defined]
     except Exception as e:
         logger.warning("decrypt_record(%s) failed: %s", record_type.__name__, e)
         return None
