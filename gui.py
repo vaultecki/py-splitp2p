@@ -11,6 +11,7 @@ window empties regularly.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import queue
@@ -117,6 +118,9 @@ class App(tk.Tk):
         super().__init__()
         self.withdraw()
         self.title("SplitP2P")
+        with contextlib.suppress(tk.TclError):  # missing if installed as a package
+            self._icon = tk.PhotoImage(file=Path(__file__).with_name("icon.png"))
+            self.iconphoto(True, self._icon)
         self.configure(bg=BG)
         apply_theme(self)
         set_size(self, (1020, 720), (760, 520))
