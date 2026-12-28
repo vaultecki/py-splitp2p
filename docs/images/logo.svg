@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>SplitP2P</title>
+  <!-- Three people, connected directly with each other, and what they divide -->
+  <rect width="256" height="256" rx="56" fill="#191c24"/>
+  <circle cx="128" cy="138" r="76" fill="none" stroke="#4a5270" stroke-width="13"/>
+  <circle cx="128.0" cy="62.0" r="29" fill="#2ecc8f" stroke="#191c24" stroke-width="10"/>
+  <circle cx="193.8" cy="176.0" r="29" fill="#4d9de0" stroke="#191c24" stroke-width="10"/>
+  <circle cx="62.2" cy="176.0" r="29" fill="#a78bfa" stroke="#191c24" stroke-width="10"/>
+  <g fill="#ffffff">
+    <rect x="96" y="131" width="64" height="14" rx="7"/>
+    <circle cx="128" cy="109" r="10"/>
+    <circle cx="128" cy="167" r="10"/>
+  </g>
+</svg>
