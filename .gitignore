@@ -69,3 +69,8 @@ target/
 .vscode/
 .idea/
 
+# Flatpak
+.flatpak-builder/
+flatpak-build/
+flatpak-repo/
+*.flatpak

@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import queue
 import secrets
 import threading
 import tkinter as tk
 import tkinter.filedialog as fd
 import tkinter.messagebox as mb
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -408,6 +411,56 @@ class QRShowDialog(Dialog):
         btn(btn_row, "Close", self.destroy, bg=BORDER, fg=FG_MUTED).pack(side="right")
 
 
+CAMERA_TEXT = "📷 Scan camera"
+PREVIEW_WIDTH = 480
+
+
+@dataclass(frozen=True)
+class _CameraResult:
+    """A picture to show, or the end of the scan with a text or an error."""
+
+    image: bytes = b""
+    text: str = ""
+    error: str = ""
+
+
+def _read_camera(stop: threading.Event, results: queue.Queue[_CameraResult]) -> None:
+    """Runs in a thread of its own, without touching Tk."""
+
+    def put(result: _CameraResult) -> None:
+        while not stop.is_set():
+            with contextlib.suppress(queue.Full):
+                results.put(result, timeout=0.2)
+                return
+
+    camera = None
+    try:
+        import cv2
+
+        camera = cv2.VideoCapture(0)
+        if not camera.isOpened():
+            put(_CameraResult(error="Camera not found."))
+            return
+        detector = cv2.QRCodeDetector()
+        while not stop.is_set():
+            ok, frame = camera.read()
+            if not ok:
+                put(_CameraResult(error="The camera delivers no picture."))
+                return
+            if text := detector.detectAndDecode(frame)[0]:
+                put(_CameraResult(text=text))
+                return
+            height, width = frame.shape[:2]
+            size = (PREVIEW_WIDTH, max(1, height * PREVIEW_WIDTH // width))
+            _, image = cv2.imencode(".ppm", cv2.resize(frame, size))
+            put(_CameraResult(image=image.tobytes()))
+    except Exception as e:
+        put(_CameraResult(error=f"Camera error: {e}"))
+    finally:
+        if camera is not None:
+            camera.release()
+
+
 class QRImportDialog(Dialog):
     """
     Reads an invitation; `result` is an Invite the user agreed to.
@@ -420,6 +473,8 @@ class QRImportDialog(Dialog):
 
     def __init__(self, parent):
         super().__init__(parent, "Join a group")
+        self._stop_camera: threading.Event | None = None  # while the camera runs
+        self._picture: tk.PhotoImage | None = None  # Tk doesn't keep it alive
         self._build()
         self.wait_window()
 
@@ -451,13 +506,15 @@ class QRImportDialog(Dialog):
         # Status-Label
         self._status = lbl(frm, "", fg=FG_DIM, font=FONT_SMALL, bg=BG)
         self._status.pack(anchor="w")
+        self._preview = tk.Label(frm, bg=BG)
 
         btn_row = tk.Frame(self, bg=BG, padx=28, pady=12)
         btn_row.pack(fill="x")
 
         # Camera scan (only if cv2 is available)
         if importlib.util.find_spec("cv2") is not None:
-            ghost(btn_row, "📷 Scan camera", self._scan_camera).pack(side="left", padx=(0, 8))
+            self._camera_button = ghost(btn_row, CAMERA_TEXT, self._scan_camera)
+            self._camera_button.pack(side="left", padx=(0, 8))
 
         # Image file
         ghost(btn_row, "🖼 Choose image", self._scan_file).pack(side="left", padx=(0, 8))
@@ -494,43 +551,52 @@ class QRImportDialog(Dialog):
             return
         self._try_decode(data)
 
-    def _scan_camera(self):
-        """OpenCV camera scan in a separate thread."""
+    def _scan_camera(self) -> None:
+        """Shows the camera in this window until it sees a QR code."""
+        if self._stop_camera:
+            self._end_scan("Scan cancelled.")
+            return
         self._set_status("Opening camera...", AMBER)
-        threading.Thread(target=self._camera_thread, daemon=True).start()
+        self._camera_button.configure(text="Stop camera")
+        self._stop_camera = threading.Event()
+        results: queue.Queue[_CameraResult] = queue.Queue(maxsize=2)
+        threading.Thread(
+            target=_read_camera, args=(self._stop_camera, results), daemon=True
+        ).start()
+        self._show_camera(self._stop_camera, results)
 
-    def _camera_thread(self):
-        try:
-            import cv2
-
-            cap = cv2.VideoCapture(0)
-            if not cap.isOpened():
-                self.after(0, lambda: self._set_status("Camera not found.", RED))
+    def _show_camera(self, stop: threading.Event, results: queue.Queue[_CameraResult]) -> None:
+        if stop.is_set():
+            return
+        with contextlib.suppress(queue.Empty):
+            result = results.get_nowait()
+            if result.image:
+                if self._picture is None:
+                    self._set_status("Hold the QR code in front of the camera.", AMBER)
+                self._picture = tk.PhotoImage(master=self, data=result.image)
+                self._preview.configure(image=self._picture)
+                self._preview.pack(pady=(8, 0))
+            else:
+                self._end_scan(result.error, RED)
+                if result.text:
+                    self._try_decode(result.text)
                 return
-            detector = cv2.QRCodeDetector()
-            self.after(
-                0,
-                lambda: self._set_status(
-                    "Camera active - hold QR code in front of camera...", AMBER
-                ),
-            )
-            while True:
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                data, _, _ = detector.detectAndDecode(frame)
-                if data:
-                    cap.release()
-                    self.after(0, partial(self._try_decode, data))
-                    return
-                cv2.imshow("Scan QR code (ESC = cancel)", frame)
-                if cv2.waitKey(1) & 0xFF == 27:  # ESC
-                    break
-            cap.release()
-            cv2.destroyAllWindows()
-            self.after(0, lambda: self._set_status("Scan cancelled.", FG_DIM))
-        except Exception as e:
-            self.after(0, partial(self._set_status, f"Camera error: {e}", RED))
+        self.after(30, self._show_camera, stop, results)
+
+    def _end_scan(self, message: str = "", color: str = FG_DIM) -> None:
+        if self._stop_camera:
+            self._stop_camera.set()
+            self._stop_camera = None
+        self._picture = None
+        self._preview.configure(image="")
+        self._preview.pack_forget()
+        self._camera_button.configure(text=CAMERA_TEXT)
+        self._set_status(message, color)
+
+    def destroy(self) -> None:
+        if self._stop_camera:
+            self._stop_camera.set()
+        super().destroy()
 
     def _scan_file(self):
         """Reads a QR code from an image file."""
@@ -559,7 +625,8 @@ class QRImportDialog(Dialog):
                 self._set_status("No QR code found in image.", RED)
         except ImportError:
             self._set_status(
-                "cv2 (OpenCV) required for image scanning:\npip install opencv-python", AMBER
+                "cv2 (OpenCV) required for image scanning:\npip install opencv-python-headless",
+                AMBER,
             )
         except Exception as e:
             self._set_status(f"Scan error: {e}", RED)

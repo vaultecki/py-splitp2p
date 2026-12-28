@@ -15,7 +15,7 @@ dependencies = [
                             # non-public parts of 0.8, so check them before upgrading.
     "multiaddr>=0.0.9",     # peer addresses, resolving the IPFS bootstrap nodes
     "qrcode[pil]>=7.4",     # QR code display (requires Pillow)
-    "opencv-python>=4.8",   # QR code scanning via camera or image file
+    "opencv-python-headless>=4.8",  # QR code scanning via camera or image file
                             # Without this: text import only
     "Pillow>=10.0",         # Attachments: preview, scaling, removing metadata
     "matplotlib>=3.7",      # Balance charts

@@ -6,9 +6,11 @@
 import csv
 import json
 import sqlite3
+import time
 import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import trio  # noqa: F401  # needs the real Path.home when it is imported
@@ -919,3 +921,73 @@ def test_late_events_of_a_replaced_network_are_ignored(app, group, monkeypatch):
     events(net.Online("y"))
     app._poll()
     assert seen == [net.Online("y")]
+
+
+class FakeCamera:
+    """Shows an empty picture first, then the code."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.frames = 0
+        self.released = False
+
+    def isOpened(self) -> bool:
+        return True
+
+    def read(self):
+        import numpy as np
+        import qrcode
+
+        self.frames += 1
+        if self.frames < 3:
+            return True, np.full((480, 640, 3), 255, np.uint8)
+        code: Any = qrcode.make(self.text)
+        return True, np.array(code.get_image().convert("RGB"))
+
+    def release(self) -> None:
+        self.released = True
+
+
+def _scan(app, monkeypatch, camera, until):
+    cv2 = pytest.importorskip("cv2")
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _index: camera)
+    monkeypatch.setattr(dialogs.mb, "askyesno", lambda *_a, **_k: True)
+    seen: list[str] = []
+
+    def act(dialog):
+        dialog._scan_camera()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and dialog.winfo_exists() and not until(dialog):
+            dialog.update()
+            time.sleep(0.01)
+        if dialog.winfo_exists():
+            seen.append(dialog._status.cget("text"))
+            dialog.destroy()
+
+    monkeypatch.setattr(dialogs.QRImportDialog, "wait_window", act)
+    return dialogs.QRImportDialog(app), seen
+
+
+def test_invitation_is_scanned_with_the_camera(app, monkeypatch):
+    invite = Invite.new(b"s" * 32, "EUR", "Trip")
+    camera = FakeCamera(invite.to_uri())
+    dialog, _ = _scan(app, monkeypatch, camera, lambda _dialog: False)
+    assert dialog.result == invite
+    assert camera.released
+
+
+def test_camera_stops_with_the_dialog(app, monkeypatch):
+    camera = FakeCamera("")
+    camera.frames = -1_000_000  # never gets to the code
+    _scan(app, monkeypatch, camera, lambda dialog: dialog._picture is not None)
+    end = time.monotonic() + 5
+    while not camera.released and time.monotonic() < end:
+        time.sleep(0.01)
+    assert camera.released
+
+
+def test_missing_camera_is_reported(app, monkeypatch):
+    camera = FakeCamera("")
+    camera.isOpened = lambda: False  # type: ignore[method-assign]
+    _, seen = _scan(app, monkeypatch, camera, lambda dialog: dialog._stop_camera is None)
+    assert seen == ["Camera not found."]
