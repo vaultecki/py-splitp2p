@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from gui import (
+    ActivityLogWindow,
     ChartsWindow,
     DatePickerFrame,
     ExpenseDialog,
@@ -1149,6 +1150,7 @@ def _app_with_network(root, network):
     app._cfg.get.side_effect = lambda k, default=None: default
     app._identity_label = tk.Label(root)
     app._net_dot, app._net_label = tk.Label(root), tk.Label(root)
+    app._sync_label = tk.Label(root)
     app.tk, app._w, app.children, app.master = root.tk, root._w, root.children, None  # type: ignore[assignment]
     app._save_own_user()
     return app
@@ -1232,3 +1234,208 @@ def test_date_picker_uses_iso_order(root):
     assert picker.get_date() == ts
     boxes[1].invoke("buttonup")
     assert boxes[1].get() == "04"
+
+
+def _try_save(root, act, **kw) -> dict:
+    """Runs act() in an ExpenseDialog and saves. Returns result, shown error, labels."""
+    out: dict = {}
+
+    def run():
+        dlg = _current_dialog(root)
+        with patch("gui.mb.showerror") as err:
+            act(dlg)
+            out["remaining"] = dlg._remaining_label.cget("text")
+            out["conversion"] = dlg._conv_label.cget("text")
+            dlg._save()
+        out["error"] = err.call_args[0][1] if err.called else None
+        out["result"] = dlg.result
+        if not dlg.result:
+            dlg.destroy()
+
+    root.after(50, run)
+    args = {"group_currency": "EUR", "rates": {}, "expense": None} | kw
+    ExpenseDialog(root, USERS, "alice", **args)
+    return out
+
+
+def _custom(total, alice, bob):
+    def act(dlg):
+        dlg._desc.set("Groceries")
+        dlg._amount.set(total)
+        dlg._split_mode.set("custom")
+        dlg._update_splits()
+        dlg._amount_vars["alice"].set(alice)
+        dlg._amount_vars["bob"].set(bob)
+
+    return act
+
+
+@pytest.mark.parametrize(
+    "alice, bob, remaining",
+    [
+        ("40", "50", "Remaining: 10.00 EUR"),
+        ("40", "60.01", "Too much: 0.01 EUR"),
+        ("-10", "110", "Enter a share"),
+        ("40", "", "Enter a share"),
+        ("nan", "60", "Enter a share"),
+    ],
+)
+def test_custom_split_must_match_the_total(root, alice, bob, remaining):
+    out = _try_save(root, _custom("100", alice, bob))
+    assert out["result"] is None
+    assert out["error"]
+    assert out["remaining"].startswith(remaining)
+
+
+def test_custom_split_matching_the_total_is_saved(root):
+    out = _try_save(root, _custom("0,30", "0.1", "0.2"))  # no float rounding trouble
+    assert out["error"] is None
+    assert out["remaining"] == "Remaining: 0.00 EUR"
+    assert out["result"]["split_custom_amounts"] == {"alice": 10, "bob": 20}
+
+
+@pytest.mark.parametrize("amount", ["nan", "inf", "0.001", "-5"])
+def test_expense_dialog_rejects_unusable_amounts(root, amount):
+    def act(dlg):
+        dlg._desc.set("x")
+        dlg._amount.set(amount)
+
+    out = _try_save(root, act)
+    assert out["result"] is None and out["error"]
+
+
+def test_editing_keeps_the_exchange_rate_unless_the_amount_changes(root):
+    from models import Expense, split_custom
+
+    exp = Expense.create("g1", "Diner", 9000, "alice")
+    exp.original_amount, exp.original_currency = 10000, "USD"  # rate was 0.90
+    exp.splits = split_custom(exp.id, "alice", {"alice": 3000, "bob": 6000}, author_pubkey="alice")
+    rates = {"EUR": 1.0, "USD": 2.0}
+
+    out = _try_save(root, lambda dlg: dlg._desc.set("Dinner"), expense=exp, rates=rates)
+    assert out["error"] is None
+    assert out["result"]["amount"] == 9000
+    assert out["result"]["original_amount"] == 10000
+
+    out = _try_save(root, lambda dlg: dlg._amount.set("200"), expense=exp, rates=rates)
+    assert out["result"] is None  # 100 EUR now, the shares still add up to 90
+    assert out["remaining"] == "Remaining: 10.00 EUR"
+
+
+def test_conversion_preview_shows_small_rates(root):
+    def act(dlg):
+        dlg._desc.set("Ramen")
+        dlg._amount.set("1000")
+        dlg._input_currency.set("JPY")
+
+    out = _try_save(root, act, rates={"EUR": 1.0, "JPY": 163.0})
+    assert out["conversion"] == "= 6.13 EUR  (1 JPY = 0.006135 EUR)"
+
+
+def _expense_in_cents():
+    from models import Expense, split_custom
+
+    exp = Expense.create("g1", "Dinner", 123456, "alice", category="Other")
+    shares = {"alice": 100000, "bob": 23456}
+    exp.splits = split_custom(exp.id, "alice", shares, author_pubkey="alice")
+    return exp
+
+
+def test_charts_show_major_units(root):
+    from matplotlib.figure import Figure
+
+    figures: list[Any] = []
+
+    def figure(*args, **kw):
+        figures.append(Figure(*args, **kw))
+        return figures[-1]
+
+    with patch("matplotlib.figure.Figure", figure):
+        ChartsWindow(root, [_expense_in_cents()], [], USERS, "EUR", "alice").destroy()
+    by_category, balance, total, history = figures[0].axes
+    assert [t.get_text() for t in by_category.texts] == ["1234.56"]
+    assert by_category.patches[0].get_width() == pytest.approx(1234.56)
+    assert {t.get_text() for t in balance.texts} == {"+234.56", "-234.56"}
+    assert list(total.lines[0].get_ydata()) == [1234.56]
+    assert {line.get_ydata()[0] for line in history.lines[:2]} == {234.56, -234.56}
+
+
+def test_activity_log_shows_major_units(root):
+    from models import Settlement
+
+    payment = Settlement.create("g1", "bob", "alice", 625, "bob")
+    win = ActivityLogWindow(root, [_expense_in_cents()], [payment], USERS, [], "EUR", "alice")
+    text = " | ".join(msg for _, _, msg in win._all_entries)
+    win.destroy()
+    assert "1234.56 EUR" in text
+    assert "6.25 EUR" in text
+
+
+def test_original_amounts_are_shown_in_major_units(root):
+    import storage
+    from models import Settlement
+
+    app = _make_bare_app(root, storage.init_db(":memory:"))
+    app.tk, app._w, app.children, app.master = root.tk, root._w, root.children, None  # type: ignore[assignment]
+    exp = _expense_in_cents()
+    exp.original_amount, exp.original_currency = 150050, "USD"
+    payment = Settlement.create("g1", "bob", "alice", 625, "bob")
+    payment.original_amount, payment.original_currency = 1000, "JPY"
+    app._render_expense_row(exp, {})
+    app._render_settlement_row(payment, {})
+    texts = [w.cget("text") for w in _widgets(app._event_list, tk.Label)]
+    assert "originally: 1500.50 USD" in texts
+    assert "originally: 1000 JPY" in texts
+
+
+def test_pdf_export_with_names_outside_latin1(root, tmp_path):
+    exp = _expense_in_cents()
+    exp.description = "Zażółć 🍕 日本 „Käse“ … " + "very long " * 10
+    users = [{"public_key": "alice", "name": "Łukasz 😀"}]  # bob is unknown: "bob…"
+    path = tmp_path / "out.pdf"
+
+    def act():
+        dlg = _current_dialog(root)
+        with (
+            patch("tkinter.filedialog.asksaveasfilename", return_value=str(path)),
+            patch("gui.mb.showinfo"),
+        ):
+            dlg._export_pdf()
+        dlg.destroy()
+
+    root.after(50, act)
+    ExportDialog(root, [exp], [], users, "EUR", "Ελλάδα 🎉")
+    assert path.stat().st_size > 0
+
+
+def test_sync_label_never_stays_at_syncing(root):
+    net = MagicMock(is_online=True, peer_count=0)
+    app = _app_with_network(root, net)
+    app.after = MagicMock()
+    label = lambda: app._sync_label.cget("text")  # noqa: E731
+    counts = dict.fromkeys(
+        ("expenses", "settlements", "comments", "splits", "attachments", "users"), 0
+    )
+
+    app._manual_history_sync()
+    assert label() == "no peers connected"
+    net.request_history_from_all.assert_not_called()
+
+    net.peer_count = 2
+    app._manual_history_sync()
+    assert label() == "Syncing..."
+    app._on_history_failed()
+    assert label() == "sync failed"
+
+    app._manual_history_sync()
+    app._on_history_synced(counts)
+    done = label()
+    assert done.endswith("+0 expenses, +0 payments")
+    app._on_history_failed()  # the other peer: one success is enough
+    assert label() == done
+
+    app._manual_history_sync()
+    app.after.call_args[0][1]()  # the earlier sync's timer must not overwrite this
+    assert label() == "Syncing..."
+    app._stop_network()
+    assert label() == "no sync"

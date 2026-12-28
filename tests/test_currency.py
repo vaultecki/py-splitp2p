@@ -117,3 +117,12 @@ def test_get_rates_falls_back_to_cache_on_fetch_failure(db):
     with patch("currency.fetch_rates_online", return_value=None):
         rates = currency.get_rates(db, "EUR")
     assert rates == {"USD": 1.1}
+
+
+def test_small_rates_are_not_rounded_away():
+    rates = {"EUR": 1.0, "JPY": 163.0, "KRW": 1700.0}
+    assert currency.exchange_rate("JPY", "EUR", rates) == pytest.approx(1 / 163)
+    assert currency.format_rate("JPY", "EUR", rates) == "1 JPY = 0.006135 EUR"
+    assert currency.format_rate("KRW", "EUR", rates) == "1 KRW = 0.0005882 EUR"
+    assert currency.format_rate("EUR", "JPY", rates) == "1 EUR = 163.0000 JPY"
+    assert currency.format_rate("EUR", "XYZ", rates) == "EUR -> XYZ: unknown"
