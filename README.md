@@ -96,9 +96,9 @@ when displaying or editing them.
 
 Conversion helpers in `models.py`:
 ```python
-to_minor(12.50, "EUR")    # → 1250
-from_minor(1250, "EUR")   # → 12.5
-format_amount(1250, "EUR") # → "12.50"
+to_minor(12.50, "EUR")  # → 1250
+from_minor(1250, "EUR")  # → 12.5
+format_amount(1250, "EUR")  # → "12.50"
 ```
 
 ---
