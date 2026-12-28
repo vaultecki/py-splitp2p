@@ -1,3 +1,6 @@
+# Copyright 2025 ecki
+# SPDX-License-Identifier: Apache-2.0
+
 """Groups with several members in one store, without any network."""
 
 from collections.abc import Callable

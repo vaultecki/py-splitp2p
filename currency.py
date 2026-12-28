@@ -1,4 +1,4 @@
-# Copyright [2025] [ecki]
+# Copyright 2025 ecki
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -70,6 +70,9 @@ CURRENCIES = _COMMON + sorted(DECIMALS.keys() - set(_COMMON))
 
 MAX_AGE = 12 * 3600  # seconds
 _API_URL = "https://open.er-api.com/v6/latest/{base}"
+# The terms of the free service ask for this link wherever its rates are used
+ATTRIBUTION = "Rates By Exchange Rate API"
+ATTRIBUTION_URL = "https://www.exchangerate-api.com"
 _RATE_DIGITS = 10  # significant digits of a stored rate
 
 

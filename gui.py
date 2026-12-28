@@ -1,4 +1,4 @@
-# Copyright [2025] [ecki]
+# Copyright 2025 ecki
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -75,6 +75,7 @@ from widgets import (
     entry,
     ghost,
     lbl,
+    link,
     px,
     scroll_area,
     set_size,
@@ -230,6 +231,7 @@ class App(tk.Tk):
         self._rates_frame.pack(fill="x")
         self._rates_age = lbl(rates, "", fg=FG_DIM, font=FONT_SMALL, bg=PANEL)
         self._rates_age.pack(anchor="w")
+        link(rates, currency.ATTRIBUTION, currency.ATTRIBUTION_URL, bg=PANEL).pack(anchor="w")
         button: dict = {"bg": BORDER, "fg": FG_MUTED, "font": FONT_SMALL}
         btn(rates, "↻ Refresh", lambda: self._load_rates(force=True), **button).pack(
             fill="x", pady=4

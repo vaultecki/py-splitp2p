@@ -1,3 +1,6 @@
+# Copyright 2025 ecki
+# SPDX-License-Identifier: Apache-2.0
+
 """The sync state machine with simulated devices: no sockets, no waiting."""
 
 import random

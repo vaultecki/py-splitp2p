@@ -1,4 +1,4 @@
-# Copyright [2025] [ecki]
+# Copyright 2025 ecki
 # SPDX-License-Identifier: Apache-2.0
 
 """Colors, fonts and small building blocks of the GUI."""
@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
+import webbrowser
 from collections.abc import Callable
 from tkinter import ttk
 from typing import Any
@@ -130,6 +131,12 @@ def lbl(parent, text, fg=FG, font=FONT, **kw):
     if "wraplength" in kw:
         kw["wraplength"] = px(parent, kw["wraplength"])
     return tk.Label(parent, text=text, fg=fg, bg=kw.pop("bg", BG), font=font, **kw)
+
+
+def link(parent, text, url, bg=BG):
+    label = lbl(parent, text, fg=BLUE, font=FONT_SMALL, bg=bg, cursor="hand2")
+    label.bind("<Button-1>", lambda _event: webbrowser.open(url))
+    return label
 
 
 def div(parent, **kw):
