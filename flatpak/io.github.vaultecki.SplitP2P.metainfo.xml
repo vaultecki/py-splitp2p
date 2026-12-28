@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.vaultecki.SplitP2P</id>
+  <name>SplitP2P</name>
+  <summary>Split shared expenses without a server</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="io.github.vaultecki">
+    <name>vaultecki</name>
+  </developer>
+  <description>
+    <p>
+      SplitP2P keeps track of who paid what in a group, for example on a trip or
+      in a shared flat, and suggests who pays whom to settle up. There is no
+      server and no account: the devices of the members sync with each other.
+    </p>
+    <ul>
+      <li>Split expenses equally, by amounts, by percent or by shares</li>
+      <li>Foreign currencies, receipts, comments and charts</li>
+      <li>Works offline and syncs later</li>
+      <li>Finds devices in the same Wi-Fi, optionally also over the internet, through a relay if there is no direct way</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.vaultecki.SplitP2P.desktop</launchable>
+  <url type="homepage">https://github.com/vaultecki/py-splitp2p</url>
+  <url type="bugtracker">https://github.com/vaultecki/py-splitp2p/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/vaultecki/py-splitp2p/main/docs/images/main.png</image>
+      <caption>Expenses and balances of a group</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-12-28" type="development"/>
+  </releases>
+</component>

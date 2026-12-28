@@ -1,0 +1,86 @@
+name: Flatpak
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - "flatpak/**"
+      - ".github/workflows/flatpak.yml"
+      - "pyproject.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_ID: io.github.vaultecki.SplitP2P
+  FLATHUB: https://dl.flathub.org/repo/flathub.flatpakrepo
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare the versions
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          newest=$(grep -m1 -oP '<release version="\K[^"]+' "flatpak/$APP_ID.metainfo.xml")
+          echo "pyproject.toml: $version, metainfo: $newest, tag: ${TAG:-none}"
+          test "$version" = "$newest"
+          test -z "$TAG" || test "$TAG" = "v$version"
+          echo "BUNDLE=SplitP2P-$version-x86_64.flatpak" >> "$GITHUB_ENV"
+
+      - name: Install the build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder appstream desktop-file-utils xvfb
+          flatpak remote-add --user --if-not-exists flathub "$FLATHUB"
+
+      - name: Check the metadata
+        run: |
+          desktop-file-validate "flatpak/$APP_ID.desktop"
+          appstreamcli validate --no-net "flatpak/$APP_ID.metainfo.xml"
+
+      - name: Build
+        run: >-
+          flatpak-builder --user --force-clean --disable-rofiles-fuse
+          --install-deps-from=flathub --repo=flatpak-repo
+          flatpak-build "flatpak/$APP_ID.yml"
+
+      - name: Bundle
+        run: flatpak build-bundle --runtime-repo="$FLATHUB" flatpak-repo "$BUNDLE" "$APP_ID"
+
+      - name: Install it and start the app
+        run: |
+          flatpak install --user -y --noninteractive "./$BUNDLE"
+          flatpak run --command=python3 "$APP_ID" - < flatpak/check.py
+          status=0
+          xvfb-run -a timeout 15 dbus-run-session flatpak run "$APP_ID" || status=$?
+          test "$status" = 124  # it was still running
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: ${{ env.BUNDLE }}
+          if-no-files-found: error
+
+  # Separate, so that only this step may change the release
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: flatpak
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" ./*.flatpak --repo "$GITHUB_REPOSITORY" --clobber

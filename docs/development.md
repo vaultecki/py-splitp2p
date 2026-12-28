@@ -30,6 +30,36 @@ edited: it pins down keys, encodings, signatures and splits byte by byte.
 The same four checks run in CI on every push/PR to `main`
 (`.github/workflows/ci.yml`).
 
+## Flatpak
+
+`flatpak/` contains everything for the Flatpak. Publishing a release on GitHub
+starts `.github/workflows/flatpak.yml`, which builds it and adds it to the
+release. Before that, `version` in `pyproject.toml` and the newest `<release>` in
+the metainfo file must match the tag, otherwise the build stops.
+
+To build it locally:
+
+```bash
+flatpak-builder --user --install --force-clean --install-deps-from=flathub \
+    flatpak-build flatpak/io.github.vaultecki.SplitP2P.yml
+```
+
+The build has no network access. All Python packages with their checksums are in
+`flatpak/python-packages.json`. After a change of the dependencies, or to get
+security updates, write it anew:
+
+```bash
+flatpak run --share=network --filesystem="$PWD" --command=python3 \
+    org.freedesktop.Sdk//26.08 flatpak/update_packages.py
+```
+
+**Licenses.** `collect_licenses.py` puts the license texts of all packages into the
+Flatpak and stops the build if one is missing; then add it to `flatpak/licenses/`.
+Look at the license of every new package. Under LGPL or MPL, compiled packages
+need their source code in the Flatpak, see `WITH_SOURCE` in `update_packages.py`
+and `zeroconf` in the manifest. Don't use wheels with other libraries inside
+without checking these, too.
+
 ## Testing with two devices
 
 [manual-p2p-test-checklist.md](manual-p2p-test-checklist.md) lists what the

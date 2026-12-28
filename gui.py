@@ -115,7 +115,7 @@ class App(tk.Tk):
     def __init__(self) -> None:
         from config_manager import ConfigManager
 
-        super().__init__()
+        super().__init__(className="SplitP2P")
         self.withdraw()
         self.title("SplitP2P")
         with contextlib.suppress(tk.TclError):  # missing if installed as a package

@@ -47,7 +47,7 @@ amount and the rate used, so later rates never change a balance.
 Two connected devices compare a checksum of their records per group. Only if
 it differs do they exchange a summary and fetch what is missing. New records
 are also pushed at once to all connected members. Attachments are fetched in
-pieces and continue after an interruption.
+pieces and continue after an interruption, but only over direct connections.
 
 Messages go over the libp2p protocol `/splitp2p/sync/2`: length (4 bytes,
 big-endian), then the message, encrypted with a key derived from the group
@@ -104,5 +104,10 @@ the relay remains.
 - **The database and the private key are not encrypted on the device.** On
   Linux/macOS only their owner can read them (mode 600). Whoever can read
   `~/.config/SplitP2P/config.json` can act in the user's name.
+- With the internet search on, DHT nodes and relays see the device's IP address
+  and peer id, a relay also which devices are connected, when, and how much they
+  exchange. They can't read messages or tell which group they belong to.
+- Hole punching tells the other side the device's addresses, so it is only done
+  with members of a common group.
 - Location and other metadata are removed from photos when they are attached.
   PDFs are attached unchanged.

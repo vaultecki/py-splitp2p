@@ -18,8 +18,8 @@
 
 Who paid for dinner, who owes whom? SplitP2P keeps track of it for a trip, a
 shared flat or a group of friends. Everybody's device holds all data of the
-group, and the devices sync directly with each other. A QR code is all it
-takes to join.
+group, and the devices sync with each other, without a server that stores
+anything. A QR code is all it takes to join.
 
 ## Features
 
@@ -28,7 +28,10 @@ takes to join.
 - **Foreign currencies:** current exchange rates, or the rate your bank used
 - **Receipts and comments:** attach photos and PDFs, discuss an expense
 - **Works offline:** changes sync as soon as devices meet again
-- **Private:** encrypted between the members, no company in between
+- **At home and on the road:** devices in the same Wi-Fi find each other by
+  themselves; optionally also over the internet, through a relay if there is no
+  direct way
+- **Private:** encrypted between the members; relays can't read anything
 - **Charts and export:** CSV and PDF
 
 | Entering an expense | Inviting others |
@@ -36,6 +39,17 @@ takes to join.
 | ![Dialog for an expense in a foreign currency, split by shares](docs/images/expense.png) | ![Invitation as QR code and text](docs/images/invite.png) |
 
 ## Installation
+
+**Flatpak (Linux, x86_64).** From version 0.3.0 on, the
+[releases](https://github.com/vaultecki/py-splitp2p/releases) contain a `.flatpak`
+file:
+
+```bash
+flatpak install --user SplitP2P-*.flatpak
+flatpak run io.github.vaultecki.SplitP2P
+```
+
+**From the source code.**
 
 Needs Python 3.12 or newer (tested with 3.12 and 3.14).
 
@@ -56,13 +70,15 @@ expense. The [handbook](docs/handbook.md) explains the rest.
 
 ## Status
 
-A working prototype. Two physical devices in different networks are not
-tested yet, so don't rely on it as your only record. More in the
+A working prototype. Connections over the internet work through real public
+relays and simulated routers, but two physical devices in different networks
+are not tested yet. So don't rely on it as your only record. More in the
 [known limitations](docs/handbook.md#known-limitations).
 
 There is also a [Rust version](https://github.com/vaultecki/rust-splitp2p) in
 development. Both use the same data format and protocol, so their devices can
-be members of the same group.
+be members of the same group. It has no relays yet, so the two only sync in the
+local network or by address.
 
 ## License
 
@@ -71,6 +87,9 @@ be members of the same group.
 Exchange rates: [Rates By Exchange Rate API](https://www.exchangerate-api.com).
 Their free service requires this link wherever the rates are used.
 
-The dependencies have licenses of their own. Two matter if the app is ever
-distributed as a ready-made package: `fpdf2` is under LGPL-3.0, and
-`opencv-python` contains FFmpeg and Qt 5 (LGPL).
+The dependencies have licenses of their own. The Flatpak contains their texts in
+`/app/share/licenses/io.github.vaultecki.SplitP2P`, `THIRD-PARTY.txt` there lists
+them. Among them are `fpdf2` (LGPL-3.0), `zeroconf` (LGPL-2.1 or later) and
+`certifi` (MPL-2.0), all with their source code. OpenCV is built without FFmpeg.
+Whoever makes other packages should know that `opencv-python-headless` from PyPI
+does contain FFmpeg (LGPL).

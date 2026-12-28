@@ -1,6 +1,8 @@
 # Manual two-device P2P test checklist
 
-Sync between nodes on one machine is covered by automated tests and scripts.
+Sync between nodes on one machine is covered by automated tests and scripts, also
+through a local relay. Public relays and hole punching between two simulated
+routers were tried on one machine.
 Two physical devices, real WLANs, firewalls and routers are not. That is what
 this list is for.
 
@@ -53,6 +55,12 @@ only one machine is available — see "Single-machine variant" at the bottom).
       "waiting for a direct connection". Back in the same WLAN it arrives.
 - [ ] Internet: note whether the connection becomes direct (home network with
       hotspot, two home networks, two hotspots) and how long finding took.
+- [ ] Internet, connected via relay: let a new device join a group with a few
+      hundred entries. All of them arrive, if necessary in several steps.
+- [ ] Internet: switch the hotspot off and on again. The devices find each other
+      again without a restart.
+- [ ] Flatpak: join by scanning a QR code with the camera, attach and open a
+      receipt, export a PDF. After a restart everything is still there.
 
 ## Core sync
 
@@ -101,6 +109,8 @@ only one machine is available — see "Single-machine variant" at the bottom).
       from Python, invitation from Rust). They find each other in the WLAN.
 - [ ] Expenses, payments, comments, edits and deletions arrive in both
       directions, and both show the same balances.
+- [ ] In different networks they don't connect, the Rust version has no relays yet
+      (known).
 - [ ] Attachments from Rust stay at "waiting for another device" (known).
 
 ## What to capture if something's wrong

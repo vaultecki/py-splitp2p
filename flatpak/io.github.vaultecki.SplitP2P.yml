@@ -1,0 +1,174 @@
+# Builds the Flatpak. See docs/development.md.
+#
+# Only software whose license allows passing it on with the app gets in, together
+# with its license texts (collect_licenses.py). Not used on purpose: the ready-made
+# OpenCV packages, which contain FFmpeg and other libraries whose sources we would
+# have to offer. OpenCV is built here with just what the QR scanner needs.
+id: io.github.vaultecki.SplitP2P
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+command: splitp2p
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=x11
+  # The camera, for scanning invitations
+  - --device=all
+  # Tk has no portal file dialogs. With less, a folder chosen for the data could
+  # exist only inside the sandbox and be lost when the app is closed. It also
+  # keeps identity and groups when switching between Flatpak and git version.
+  - --filesystem=home
+
+cleanup:
+  - /bin/tclsh*
+  - /bin/wish*
+  - /bin/opencv*
+  - /bin/setup_vars*
+  # Extensions of Tcl that the app doesn't use
+  - /bin/sqlite3*
+  - /lib/itcl*
+  - /lib/sqlite*
+  - /lib/tdbc*
+  - /lib/thread*
+  - /lib/*Config.sh
+  - /man
+  - /include
+  - /lib/cmake
+  - /lib/pkgconfig
+  - /share/man
+  - /share/opencv*
+  - /share/licenses/opencv5
+  - "*.a"
+  - "*.la"
+
+modules:
+  # The runtime has Python, but without tkinter
+  - name: tcl
+    buildsystem: autotools
+    subdir: unix
+    post-install:
+      - install -Dm644 ../license.terms /app/share/licenses/$FLATPAK_ID/tcl/license.terms
+    sources:
+      - type: archive
+        url: https://prdownloads.sourceforge.net/tcl/tcl8.6.19-src.tar.gz
+        sha256: 667c2d3302c90d9d8c7285a3de744ee8ad97e725b959b4049a0f45a1d7a65238
+
+  - name: tk
+    buildsystem: autotools
+    subdir: unix
+    config-opts:
+      - --with-tcl=/app/lib
+    post-install:
+      - install -Dm644 ../license.terms /app/share/licenses/$FLATPAK_ID/tk/license.terms
+    sources:
+      - type: archive
+        url: https://prdownloads.sourceforge.net/tcl/tk8.6.19-src.tar.gz
+        sha256: 819e4b60ff0ff37595673d69848a90377503366728a310ec9c7af0ef4eb7d013
+
+  - name: tkinter
+    buildsystem: simple
+    build-commands:
+      - python3 -c 'import sys; assert sys.version_info[:2] == (3, 14), "take the sources of this version"'
+      - >-
+        gcc -shared -fPIC -O2 -DWITH_APPINIT -DPy_BUILD_CORE_MODULE
+        $(python3-config --includes) -I$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')/internal
+        -I/app/include Modules/_tkinter.c Modules/tkappinit.c
+        -L/app/lib -ltk8.6 -ltcl8.6 -lX11
+        -o _tkinter$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+      - install -Dm755 -t /app/lib/python3.14/site-packages _tkinter*.so
+      - rm -rf Lib/tkinter/test Lib/tkinter/__pycache__
+      - cp -r Lib/tkinter /app/lib/python3.14/site-packages/
+      - install -Dm644 LICENSE /app/share/licenses/$FLATPAK_ID/python-tkinter/LICENSE
+    sources:
+      - type: archive
+        url: https://www.python.org/ftp/python/3.14.10/Python-3.14.10.tar.xz
+        sha256: de414a57119abef52784d8993e341d53aed635fc2b05c2607d9f98a2c5b72032
+
+  - name: python-packages
+    buildsystem: simple
+    build-commands:
+      # Only for building, not part of the app
+      - pip3 install --no-index --no-deps --target=/tmp/build-tools setuptools-*.whl
+      - mkdir packages && mv *.whl *.tar.gz packages/ && rm packages/setuptools-*
+      # zeroconf is LGPL and partly compiled, so its source goes along
+      - install -Dm644 -t /app/share/licenses/$FLATPAK_ID/sources packages/zeroconf-*.tar.gz && rm packages/zeroconf-*.tar.gz
+      # --ignore-installed: the SDK has packages that the runtime lacks
+      - PYTHONPATH=/tmp/build-tools pip3 install --ignore-installed --no-index --no-deps --no-build-isolation --prefix=/app packages/*
+    cleanup:
+      - /bin
+    sources:
+      - python-packages.json
+
+  - name: opencv
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DBUILD_LIST=python3,objdetect,videoio,imgcodecs
+      - -DOPENCV_PYTHON3_INSTALL_PATH=/app/lib/python3.14/site-packages
+      - -DBUILD_TESTS=OFF
+      - -DBUILD_PERF_TESTS=OFF
+      - -DBUILD_EXAMPLES=OFF
+      - -DBUILD_opencv_apps=OFF
+      - -DBUILD_JAVA=OFF
+      - -DOPENCV_GENERATE_SETUPVARS=OFF
+      - -DWITH_V4L=ON
+      - -DWITH_JPEG=ON
+      - -DWITH_PNG=ON
+      - -DWITH_WEBP=ON
+      # From the runtime, not from the copies in OpenCV
+      - -DBUILD_JPEG=OFF
+      - -DBUILD_PNG=OFF
+      - -DBUILD_WEBP=OFF
+      - -DBUILD_ZLIB=OFF
+      # Not needed, and partly under other licenses
+      - -DWITH_FFMPEG=OFF
+      - -DWITH_GSTREAMER=OFF
+      - -DWITH_QT=OFF
+      - -DWITH_GTK=OFF
+      - -DWITH_IPP=OFF
+      - -DWITH_ITT=OFF
+      - -DWITH_TIFF=OFF
+      - -DWITH_OPENJPEG=OFF
+      - -DWITH_JASPER=OFF
+      - -DWITH_OPENEXR=OFF
+      - -DWITH_AVIF=OFF
+      - -DWITH_LAPACK=OFF
+      - -DWITH_OPENCL=OFF
+      - -DWITH_PROTOBUF=OFF
+      - -DWITH_VA=OFF
+      - -DWITH_1394=OFF
+      - -DWITH_OBSENSOR=OFF
+      - -DWITH_HARFBUZZ=OFF
+    post-install:
+      - install -Dm644 -t /app/share/licenses/$FLATPAK_ID/opencv ../LICENSE ../COPYRIGHT
+      # Those of the third-party code inside OpenCV
+      - mv /app/share/licenses/opencv5/* /app/share/licenses/$FLATPAK_ID/opencv/
+    sources:
+      - type: archive
+        url: https://github.com/opencv/opencv/archive/refs/tags/5.1.0.tar.gz
+        sha256: 638c1dae7e37e45afea21aa217dc667ad7cf57acc66cdf652c074f1e0e5ad6d2
+
+  - name: splitp2p
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 -t /app/share/splitp2p *.py icon.png
+      - install -Dm755 flatpak/splitp2p.sh /app/bin/splitp2p
+      - install -Dm644 -t /app/share/applications flatpak/$FLATPAK_ID.desktop
+      - install -Dm644 -t /app/share/metainfo flatpak/$FLATPAK_ID.metainfo.xml
+      - install -Dm644 docs/images/logo.svg /app/share/icons/hicolor/scalable/apps/$FLATPAK_ID.svg
+      - install -Dm644 icon.png /app/share/icons/hicolor/128x128/apps/$FLATPAK_ID.png
+      - install -Dm644 LICENSE /app/share/licenses/$FLATPAK_ID/splitp2p/LICENSE
+      - python3 flatpak/collect_licenses.py /app/lib/python3.14/site-packages flatpak/licenses /app/share/licenses/$FLATPAK_ID
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
+          - venv
+          - .venv
+          - .flatpak-builder
+          - flatpak-build
+          - flatpak-repo

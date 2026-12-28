@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SplitP2P
+GenericName=Expense splitting
+Comment=Split shared expenses without a server
+Exec=splitp2p
+Icon=io.github.vaultecki.SplitP2P
+Categories=Office;Finance;
+Keywords=expenses;split;debts;money;group;
+StartupWMClass=SplitP2P

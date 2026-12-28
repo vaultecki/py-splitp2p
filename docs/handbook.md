@@ -79,7 +79,8 @@ receipts and comments. The window follows changes by the others.
 You can attach up to 5 files to an expense (JPEG, PNG, WebP or PDF, up to
 10 MB each). Photos are made smaller, and metadata such as the location is
 removed. PDFs stay as they are. The other devices fetch the files by
-themselves as soon as a device that has them is connected.
+themselves as soon as they are connected *directly* with a device that has them,
+not only via a relay (see [Syncing](#syncing)).
 
 ## Syncing
 
@@ -101,16 +102,28 @@ other members: if Anna meets Ben and then Cara, Cara also gets Ben's changes.
 
 **Connecting by hand.** If the devices don't find each other (guest Wi-Fi, VPN,
 other subnet), open "Connect" on both and enter the address shown on one device
-on the other. For a connection with the Rust version, use the full address.
+on the other. This works within a network, not across the internet. For a connection with the Rust version, use the full address.
 
 **Over the internet.** Switch on "Find group members over the internet" in the
-settings of both devices. Finding each other can take a few minutes. If the
-devices can't reach each other directly, they use a relay, a stranger's computer
-in the public IPFS network ("via relay" at the top). It passes on expenses,
-payments and comments, but no receipts: these wait for a direct connection, for
-example in the same WLAN. Many entries at once can take a while. Your IP address
-becomes visible to computers in that network, but not which group you are in or
-what it contains.
+settings of all devices. Finding each other usually takes one or two minutes,
+sometimes longer. You don't have to set up anything on your router.
+
+If the devices can't reach each other directly, they connect through a **relay**,
+a stranger's computer in the public IPFS network. The top of the window then
+says "via relay". The app keeps trying to replace this by a direct connection,
+which many home routers allow and mobile networks often don't. Through a relay
+
+- expenses, payments and comments arrive as usual, but many at once can take
+  several minutes, since public relays cut a connection after a short while and
+  the app continues with the next one,
+- receipts are not transferred. They wait for a direct connection, for example
+  until you are in the same Wi-Fi.
+
+**Who sees what.** With this setting on, computers in the IPFS network see your
+IP address. A relay also sees which two devices are connected, when, and how much
+data they exchange. Nobody but the members can read the entries or see which
+group you are in. With the setting off, the app only syncs in the local network
+and with addresses you enter.
 
 ## Charts, export and log
 
@@ -123,6 +136,9 @@ what it contains.
 
 "Settings" changes your name, the storage location and the internet search. For
 a new name you choose the groups in which it applies.
+
+The Flatpak uses the same places, so you can switch without losing anything.
+Never run both at the same time.
 
 | What | Where (Linux) | Where (Windows) |
 |------|---------------|-----------------|
@@ -144,8 +160,19 @@ and have the same group. Guest networks often separate devices from each other.
 A firewall must allow incoming TCP connections on the port shown in "Connect",
 and UDP port 5353. Otherwise connect by hand.
 
+**The devices don't find each other over the internet.** "Find group members over
+the internet" must be on for both, and both apps must run at the same time. Wait
+a few minutes. `splitp2p.log` should say "Reachable through the relay"; if not,
+the network you are in probably blocks such connections (some company, school and
+hotel networks do), or no relay had room. The app tries again by itself. All
+devices need version 0.2.0 or newer.
+
 **A receipt stays at "waiting for another device".** Nobody who has the file is
 connected. The Rust version doesn't hand out receipts yet.
+
+**A receipt stays at "waiting for a direct connection".** You are only connected
+via a relay, which doesn't pass on receipts. It arrives by itself once the
+devices are in the same Wi-Fi or a direct connection succeeds.
 
 **"Exchange rates are not available right now".** The last known rates stay in
 use. You can always enter a rate yourself.
@@ -153,14 +180,15 @@ use. You can always enter a rate yourself.
 **Two people have the same name.** The app adds a piece of their key, for
 example "Anna · 1a2bd8e5".
 
-**Anything else.** `splitp2p.log`, in the folder from which you started the
-app, says more. Please report problems as an
+**Anything else.** `splitp2p.log` says more. It is in the folder from which you
+started the app, with the Flatpak in `~/.local/share/SplitP2P`. Please report problems as an
 [issue](https://github.com/vaultecki/py-splitp2p/issues). The log may contain
 IP addresses, so look through it before you publish it.
 
 ## Known limitations
 
-- Two physical devices in different networks have not been tested yet, see the [checklist](manual-p2p-test-checklist.md).
+- Two physical devices in different networks have not been tested yet, see the
+  [checklist](manual-p2p-test-checklist.md).
 - Members can't be removed from a group.
 - Groups of versions before the common format with Rust can't be taken over. The
   app leaves the old database untouched and starts a new one next to it
@@ -170,3 +198,4 @@ IP addresses, so look through it before you publish it.
   connection, so receipts are not transferred there.
 - Relays are run by volunteers. If none can be found, devices only connect in the
   local network, by address, or if one is reachable from the internet.
+- The Rust version can't connect through relays yet.
