@@ -208,6 +208,7 @@ def test_build_splits_dispatches_by_mode(root):
     from gui import App
 
     app = App.__new__(App)  # bypass __init__ (no DB/network needed for this)
+    app._own_pubkey = "alice"
 
     equal = app._build_splits(
         "exp1",
@@ -404,7 +405,7 @@ def test_expense_dialog_edit_prefills_equal_split(root):
     from models import Expense, split_equally
 
     exp = Expense.create(group_id="g1", description="Dinner", amount=1000, author_pubkey="alice")
-    exp.splits = split_equally(exp.id, exp.amount, "alice", ["alice", "bob"])
+    exp.splits = split_equally(exp.id, exp.amount, "alice", ["alice", "bob"], author_pubkey="alice")
 
     def act(dlg):
         assert dlg._split_mode.get() == "equal"

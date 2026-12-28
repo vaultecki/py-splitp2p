@@ -1018,7 +1018,7 @@ class ExpenseDialog(tk.Toplevel):
         )
         if exp:
             default_payer = next(
-                (_u(m)[1] for m in self.members if _u(m)[0] == exp.author_pubkey), default_payer
+                (_u(m)[1] for m in self.members if _u(m)[0] == exp.payer_key), default_payer
             )
         self._payer_var.set(default_payer)
         _combobox(frm, self._payer_var, payer_names).pack(fill="x", pady=(2, 8))
@@ -1933,7 +1933,7 @@ class ExportDialog(tk.Toplevel):
                             e.category,
                             format_amount(e.amount, self.currency),
                             self.currency,
-                            self._member_name(e.author_pubkey),
+                            self._member_name(e.payer_key),
                             splits,
                             original,
                             e.original_currency or "",
@@ -2054,7 +2054,7 @@ class ExportDialog(tk.Toplevel):
                     e.description,
                     e.category,
                     f"{format_amount(e.amount, self.currency)} {self.currency}",
-                    self._member_name(e.author_pubkey),
+                    self._member_name(e.payer_key),
                     f"{pct:.1f}%",
                 )
             total = sum(e.amount for e in self.expenses)
@@ -2097,9 +2097,7 @@ class ExportDialog(tk.Toplevel):
             )
             for m in self.members:
                 paid = sum(
-                    e.amount
-                    for e in self.expenses
-                    if e.author_pubkey == _u(m)[0] and not e.is_deleted
+                    e.amount for e in self.expenses if e.payer_key == _u(m)[0] and not e.is_deleted
                 )
                 owes = sum(
                     s.amount
@@ -2493,6 +2491,8 @@ class ActivityLogWindow(tk.Toplevel):
 
 
 class App(tk.Tk):
+    _refresh_job: str | None = None  # pending _schedule_refresh() timer
+
     def __init__(self):
         super().__init__()
         self.withdraw()
@@ -2523,8 +2523,8 @@ class App(tk.Tk):
         self._log_window = None
         # Suche / Filter
         self._search_text = tk.StringVar()
-        self._filter_cat = tk.StringVar(value="Alle")
-        self._filter_member = tk.StringVar(value="Alle")
+        self._filter_cat = tk.StringVar(value="All")
+        self._filter_member = tk.StringVar(value="All")
 
         self._build_ui()
         self._init_identity()
@@ -3234,8 +3234,18 @@ class App(tk.Tk):
         result = []
         for row in get_expenses(self._db, self._group_id):
             exp = Expense.from_wire_dict(dict(row))
-            exp.splits = [Split.from_wire_dict(dict(s)) for s in get_splits(self._db, exp.id)]
-            att_rows = get_attachments(self._db, exp.id)
+            # Only splits of the current version: those of a newer one may
+            # arrive before the expense itself.
+            exp.splits = [
+                Split.from_wire_dict(dict(s))
+                for s in get_splits(self._db, exp.id)
+                if s["lamport_clock"] == exp.lamport_clock
+            ]
+            att_rows = [
+                a
+                for a in get_attachments(self._db, exp.id)
+                if a["author_pubkey"] == exp.author_pubkey
+            ]
             exp.attachment = Attachment(**dict(att_rows[0])) if att_rows else None
             result.append(exp)
         return result
@@ -3251,7 +3261,6 @@ class App(tk.Tk):
     def _save_expense(self, expense):
         from crypto import sign_record
         from storage import mark_attachment_stored, save_expense, save_splits
-        from storage import save_attachment as db_save_attachment
 
         expense.lamport_clock = self._next_lamport()
         expense.signature = sign_record(expense, self._own_key)
@@ -3275,30 +3284,44 @@ class App(tk.Tk):
             signature=expense.signature,
         )
         save_splits(self._db, expense.id, [s.to_wire_dict() for s in expense.splits])
+        self._remove_old_attachments(expense)
         if expense.attachment and not expense.attachment.signature:
             # A brand-new attachment (not one already saved/signed on a
             # previous edit) — sign, persist the metadata row, mark stored.
             expense.attachment.lamport_clock = expense.lamport_clock
             expense.attachment.signature = sign_record(expense.attachment, self._own_key)
-            db_save_attachment(
-                self._db,
-                id=expense.attachment.id,
-                belongs_to=expense.attachment.belongs_to,
-                timestamp=expense.attachment.timestamp,
-                lamport_clock=expense.attachment.lamport_clock,
-                author_pubkey=expense.attachment.author_pubkey,
-                sha256=expense.attachment.sha256,
-                filename=expense.attachment.filename,
-                mime=expense.attachment.mime,
-                size=expense.attachment.size,
-                signature=expense.attachment.signature,
-            )
+            self._store_attachment(expense.attachment)
             mark_attachment_stored(self._db, expense.attachment.sha256)
             if self._network:
                 self._network.publish_attachment(expense.attachment)
         if self._network:
             self._network.publish_expense(expense)
             self._network.publish_splits(expense.splits)
+
+    def _store_attachment(self, att) -> bool:
+        from storage import save_attachment
+
+        return save_attachment(self._db, **att.to_wire_dict())
+
+    def _remove_old_attachments(self, expense) -> None:
+        """Tombstones attachments that were removed or replaced in the dialog.
+        The file itself stays on disk; it is just no longer shown or served."""
+        from crypto import sign_record
+        from models import Attachment
+        from storage import get_attachments
+
+        keep = expense.attachment.id if expense.attachment else None
+        for row in get_attachments(self._db, expense.id):
+            if row["id"] == keep or row["author_pubkey"] != self._own_pubkey:
+                continue
+            old = Attachment(**dict(row))
+            old.is_deleted = 1
+            old.timestamp = int(time.time())
+            old.lamport_clock = expense.lamport_clock
+            old.signature = sign_record(old, self._own_key)
+            self._store_attachment(old)
+            if self._network:
+                self._network.publish_attachment(old)
 
     def _save_settlement(self, settlement):
         from crypto import sign_record
@@ -3330,12 +3353,18 @@ class App(tk.Tk):
         """Builds Split records for an expense according to its chosen split mode."""
         from models import split_by_percent, split_custom, split_equally
 
+        # Signed by us as the expense's author, even if somebody else paid
+        author = self._own_pubkey
         mode = r.get("split_mode", "equal")
         if mode == "percent" and r.get("split_percentages"):
-            return split_by_percent(expense_id, payer_key, amount, r["split_percentages"])
+            return split_by_percent(
+                expense_id, payer_key, amount, r["split_percentages"], author_pubkey=author
+            )
         if mode == "custom" and r.get("split_custom_amounts"):
-            return split_custom(expense_id, payer_key, r["split_custom_amounts"])
-        return split_equally(expense_id, amount, payer_key, debtor_keys)
+            return split_custom(
+                expense_id, payer_key, r["split_custom_amounts"], author_pubkey=author
+            )
+        return split_equally(expense_id, amount, payer_key, debtor_keys, author_pubkey=author)
 
     def _build_attachment(self, expense_id, r):
         """Builds (or carries over) the Attachment for an expense, now that
@@ -3443,6 +3472,7 @@ class App(tk.Tk):
         from storage import save_expense
 
         expense.is_deleted = 1
+        expense.splits = []  # they belong to the previous version
         expense.timestamp = int(time.time())
         expense.lamport_clock = self._next_lamport()
         expense.signature = sign_record(expense, self._own_key)
@@ -3467,6 +3497,20 @@ class App(tk.Tk):
         self._append_log("info", f"Expense deleted: '{expense.description}'")
         self._post_system_comment(expense.id, f"Deleted by {self._own_name}")
         self._refresh()
+
+    def _post_system_comment(self, belongs_to: str, text: str) -> None:
+        """Local-only note on an expense, never synced."""
+        import uuid as _uuid
+
+        from storage import save_comment_system
+
+        save_comment_system(
+            self._db,
+            id=str(_uuid.uuid4()),
+            belongs_to=belongs_to,
+            timestamp=int(time.time()),
+            comment=text,
+        )
 
     # ── Ausgleichszahlungen ─────────────────────────────────────────
 
@@ -3509,6 +3553,13 @@ class App(tk.Tk):
         self._refresh()
 
     def _delete_settlement(self, settlement):
+        if settlement.author_pubkey != self._own_pubkey:
+            mb.showerror(
+                "Permission denied",
+                "Only the original creator can delete this payment.",
+                parent=self,
+            )
+            return
         if not mb.askyesno("Delete", "Delete payment?", parent=self):
             return
         from crypto import sign_record
@@ -3540,6 +3591,15 @@ class App(tk.Tk):
         self._refresh()
 
     # ── Refresh / Render ────────────────────────────────────────────
+
+    def _schedule_refresh(self) -> None:
+        """Coalesces the refreshes of a burst of incoming records into one."""
+        if self._refresh_job is None:
+            self._refresh_job = self.after(100, self._run_scheduled_refresh)
+
+    def _run_scheduled_refresh(self) -> None:
+        self._refresh_job = None
+        self._refresh()
 
     def _refresh(self):
         from models import format_amount
@@ -3691,7 +3751,7 @@ class App(tk.Tk):
                 return False
             if (
                 mbr_pk
-                and mbr_pk != e.author_pubkey
+                and mbr_pk not in (e.author_pubkey, e.payer_key)
                 and not any(s.debtor_key == mbr_pk for s in e.splits)
             ):
                 return False
@@ -3766,7 +3826,7 @@ class App(tk.Tk):
         ts_str = time.strftime("%d.%m.%Y", time.localtime(exp.display_date()))
         _lbl(
             left,
-            f"{name(exp.author_pubkey)} hat bezahlt  ·  {ts_str}",
+            f"{name(exp.payer_key)} hat bezahlt  ·  {ts_str}",
             fg=FG_DIM,
             font=FONT_SMALL,
             bg=PANEL,
@@ -3884,7 +3944,10 @@ class App(tk.Tk):
             font=FONT_LARGE,
             bg=BG,
         ).pack(anchor="e")
-        _ghost(right, "✕", lambda s=s: self._delete_settlement(s)).pack(anchor="e")
+        if s.author_pubkey == self._own_pubkey:
+            _ghost(right, "✕", lambda s=s: self._delete_settlement(s)).pack(anchor="e")
+        else:
+            _lbl(right, "(read only)", fg=FG_DIM, font=FONT_SMALL, bg=BG).pack(anchor="e")
 
         _div(self._event_list).pack(fill="x")
 
@@ -4001,7 +4064,7 @@ class App(tk.Tk):
         )
 
     def _on_net_expense(self, expense):
-        from storage import save_expense, save_splits
+        from storage import save_expense, save_split
 
         self._next_lamport(expense.lamport_clock)
         changed = save_expense(
@@ -4022,21 +4085,36 @@ class App(tk.Tk):
         )
         if not changed:
             return
-        if expense.splits:
-            save_splits(self._db, expense.id, [s.to_wire_dict() for s in expense.splits])
-        self._refresh()
+        for s in expense.splits:
+            save_split(self._db, s.to_wire_dict())
+        self._schedule_refresh()
+
+    def _on_net_settlement(self, settlement):
+        from storage import save_settlement
+
+        self._next_lamport(settlement.lamport_clock)
+        if save_settlement(self._db, **settlement.to_wire_dict()):
+            self._schedule_refresh()
+
+    def _belongs_to_other_group(self, record_id: str) -> bool:
+        """Child records carry no group, so check the parent's (if known yet)."""
+        from storage import get_record_group
+
+        return get_record_group(self._db, record_id) not in (None, self._group_id)
 
     def _on_net_split(self, split):
-        from storage import get_splits, save_splits
+        from storage import save_split
 
-        existing = [dict(s) for s in get_splits(self._db, split.belongs_to) if s["id"] != split.id]
-        existing.append(split.to_wire_dict())
-        save_splits(self._db, split.belongs_to, existing)
-        self._refresh()
+        if self._belongs_to_other_group(split.belongs_to):
+            return
+        if save_split(self._db, split.to_wire_dict()):
+            self._schedule_refresh()
 
     def _on_net_comment(self, comment):
         from storage import save_comment_user
 
+        if self._belongs_to_other_group(comment.belongs_to):
+            return
         if save_comment_user(
             self._db,
             id=comment.id,
@@ -4048,26 +4126,21 @@ class App(tk.Tk):
             comment=comment.comment,
             signature=comment.signature,
         ):
-            self._refresh()
+            self._schedule_refresh()
 
     def _on_net_attachment(self, attachment):
-        from storage import attachment_exists, save_attachment
+        from storage import attachment_exists, get_expense
 
-        save_attachment(
-            self._db,
-            id=attachment.id,
-            belongs_to=attachment.belongs_to,
-            timestamp=attachment.timestamp,
-            lamport_clock=attachment.lamport_clock,
-            author_pubkey=attachment.author_pubkey,
-            sha256=attachment.sha256,
-            filename=attachment.filename,
-            mime=attachment.mime,
-            size=attachment.size,
-            signature=attachment.signature,
-        )
+        if self._belongs_to_other_group(attachment.belongs_to):
+            return
+        parent = get_expense(self._db, attachment.belongs_to)
+        if parent and parent["author_pubkey"] != attachment.author_pubkey:
+            return
+        if self._store_attachment(attachment):
+            self._schedule_refresh()
         if (
-            not attachment_exists(attachment.sha256)
+            not attachment.is_deleted
+            and not attachment_exists(attachment.sha256)
             and self._network
             and attachment.sha256 not in self._pending_downloads
         ):
@@ -4091,7 +4164,7 @@ class App(tk.Tk):
         if changed:
             label = f"Member joined: {user.name}" if is_new else f"Member updated: {user.name}"
             self._append_log("recv", label)
-            self._refresh()
+            self._schedule_refresh()
 
     # -- Activity log --
 

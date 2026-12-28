@@ -141,12 +141,11 @@ def test_get_expenses_excludes_deleted_by_default(db):
     assert len(storage.get_expenses(db, "g1", include_deleted=True)) == 2
 
 
-def test_save_expense_crdt_tiebreak_by_author_pubkey(db):
-    _save_expense(db, timestamp=100, lamport_clock=5, author_pubkey="bob")
-    # Same lamport_clock and timestamp -> higher author_pubkey wins
-    won = _save_expense(db, timestamp=100, lamport_clock=5, author_pubkey="zzz", description="New")
-    assert won is True
-    assert storage.get_expense(db, "e1")["description"] == "New"
+def test_save_expense_rejects_other_author(db):
+    _save_expense(db, timestamp=100, lamport_clock=5, author_pubkey="bob", description="Old")
+    won = _save_expense(db, timestamp=200, lamport_clock=9, author_pubkey="zzz", description="New")
+    assert won is False
+    assert storage.get_expense(db, "e1")["description"] == "Old"
 
 
 def test_save_and_get_splits(db):
@@ -350,10 +349,9 @@ def test_wins_prefers_higher_lamport_clock():
     assert storage._wins(3, 100, 5, 200) is False
 
 
-def test_wins_tiebreaks_on_timestamp_then_author():
+def test_wins_tiebreaks_on_timestamp():
     assert storage._wins(5, 200, 5, 100) is True
-    assert storage._wins(5, 100, 5, 100, "zzz", "aaa") is True
-    assert storage._wins(5, 100, 5, 100, "aaa", "zzz") is False
+    assert storage._wins(5, 100, 5, 100) is False
 
 
 def test_attachment_exists_and_path(tmp_path):

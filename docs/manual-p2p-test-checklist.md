@@ -61,10 +61,11 @@ only one machine is available — see "Single-machine variant" at the bottom).
 
 ## Concurrent edits (CRDT/Lamport merge)
 
-- [ ] Both devices simultaneously (or close together) edit the *same*
-      expense (e.g. both change its description) while both are online.
-      Confirm both devices converge to the *same* final value afterward
-      (not left showing two different descriptions).
+- [ ] Only the creator can edit or delete an expense or payment. Confirm the
+      other device shows "(read only)" for it.
+- [ ] Device B: quit the app. Device A: edit an expense's amount and split.
+      Device B: restart. Confirm both show the new amount, each participant
+      listed once, and the same balances.
 
 ## Multi-device charts/export sanity
 

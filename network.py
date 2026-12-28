@@ -30,6 +30,7 @@ import hashlib
 import json
 import logging
 import queue as _queue
+import re
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,6 +45,7 @@ SYNC_PROTOCOL = "/splitp2p/sync/1.0"
 FILE_PROTOCOL = "/splitp2p/files/1.0"
 HISTORY_PROTOCOL = "/splitp2p/history/1.0"  # delta sync via Lamport maps
 CHUNK_SIZE = 16_384
+MAX_REQUEST_SIZE = 16 * 1024 * 1024  # history request (Lamport map of the whole group)
 P2P_PORT = 8000
 DOWNLOAD_RETRIES = 3
 RETRY_BACKOFF = (1, 3, 7)
@@ -54,6 +56,35 @@ IPFS_BOOTSTRAP = [
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
 ]
+
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def is_valid_sha256(value: object) -> bool:
+    """Hashes from peers become file names, so anything else must be refused."""
+    return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
+
+
+async def _write_all(stream, data: bytes) -> None:
+    """Writes in pieces: libp2p refuses single writes above 65535 bytes."""
+    for i in range(0, len(data), CHUNK_SIZE):
+        await stream.write(data[i : i + CHUNK_SIZE])
+
+
+async def _read_line(stream) -> bytes:
+    """Reads up to the first newline; one read() may return only a part."""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(CHUNK_SIZE)
+        if not chunk:
+            return bytes(buf)
+        end = chunk.find(b"\n")
+        if end >= 0:
+            return bytes(buf + chunk[:end])
+        buf += chunk
+        if len(buf) > MAX_REQUEST_SIZE:
+            raise ValueError("history request too large")
 
 
 def _build_listen_addrs(port: int) -> list:
@@ -379,10 +410,50 @@ class P2PNetwork:
                 return None
             if not verify_record(record, pubkey):
                 return None
+            if not self._is_acceptable(record):
+                logger.warning(
+                    "Rejected %s %s", record_type.__name__, getattr(record, "id", "")[:8]
+                )
+                return None
             return record
         except Exception as e:
             logger.warning("decrypt_and_verify(%s): %s", record_type.__name__, repr(e))
             return None
+
+    def _is_acceptable(self, record) -> bool:
+        """
+        Checks beyond the record's own signature: it must belong to this group,
+        its id (and for splits and attachments also the expense's id) must have
+        been issued by its author, and an expense's embedded splits (not covered
+        by the expense signature) must be signed by the same author for exactly
+        this version.
+        """
+        from crypto import verify_record
+        from models import Attachment, Expense, Split, User, is_id_of_author
+
+        if getattr(record, "group_id", self._group_id) != self._group_id:
+            return False
+        if isinstance(record, User):  # identified by public key, has no id
+            return True
+        author = record.author_pubkey
+        if not is_id_of_author(record.id, author):
+            return False
+        if isinstance(record, Split | Attachment) and not is_id_of_author(
+            record.belongs_to, author
+        ):
+            return False
+        if isinstance(record, Attachment):
+            return is_valid_sha256(record.sha256)
+        if isinstance(record, Expense):
+            return all(
+                s.belongs_to == record.id
+                and is_id_of_author(s.id, record.author_pubkey)
+                and s.author_pubkey == record.author_pubkey
+                and s.lamport_clock == record.lamport_clock
+                and verify_record(s, s.author_pubkey)
+                for s in record.splits
+            )
+        return True
 
     async def _dispatch(self, msg) -> None:
         from models import Attachment, Expense, Settlement, Split, User, UserComment
@@ -429,10 +500,14 @@ class P2PNetwork:
                 from crypto import _verify
 
                 user = User.from_wire_dict(packet["user_data"])
-                if _verify(user.canonical_bytes(), packet.get("signature", ""), user.public_key):
+                if self._is_acceptable(user) and _verify(
+                    user.canonical_bytes(), packet.get("signature", ""), user.public_key
+                ):
                     self.callbacks.on_user_received(user)
                 else:
-                    logger.warning("Invalid signature on user packet %s", user.public_key[:12])
+                    logger.warning(
+                        "Invalid signature or group on user packet %s", user.public_key[:12]
+                    )
             else:
                 logger.debug("Unknown packet type: %s", ptype)
 
@@ -563,11 +638,15 @@ class P2PNetwork:
 
     async def _file_serve_handler(self, stream) -> None:
         try:
-            sha256 = (await stream.read(64)).decode().strip()
-            if len(sha256) != 64:
+            sha256 = (await stream.read(64)).decode()
+            if not is_valid_sha256(sha256):
+                logger.warning("File request with invalid hash refused")
                 return
-            from storage import STORAGE_DIR
+            from storage import STORAGE_DIR, attachment_in_group
 
+            if not self._db or not attachment_in_group(self._db, sha256, self._group_id):
+                logger.warning("File %s is not part of this group, refused", sha256[:12])
+                return
             path = Path(STORAGE_DIR) / sha256
             if not path.exists():
                 return
@@ -590,6 +669,9 @@ class P2PNetwork:
     # ------------------------------------------------------------------
 
     async def _download_file_all_peers(self, sha256: str) -> None:
+        if not is_valid_sha256(sha256):
+            logger.warning("Not requesting file with invalid hash")
+            return
         for pid in list(self._peers):
             ok = await self._download_file(pid, sha256)
             if ok:
@@ -639,7 +721,10 @@ class P2PNetwork:
 
                 with temp.open("wb") as f:
                     buf = b""
-                    while True:
+                    complete = False
+                    # Stop at the sentinel: reading on raises StreamEOF once
+                    # the server has closed the stream.
+                    while not complete:
                         with trio.move_on_after(30) as cancel:
                             try:
                                 data = await stream.read(CHUNK_SIZE + 200)
@@ -654,7 +739,7 @@ class P2PNetwork:
                         while len(buf) >= 4:
                             frame_len = int.from_bytes(buf[:4], "big")
                             if frame_len == 0:  # EOF sentinel
-                                buf = b""
+                                complete = True
                                 break
                             if len(buf) < 4 + frame_len:
                                 break
@@ -773,12 +858,15 @@ class P2PNetwork:
         """
         Delta history sync.
 
-        Request:  JSON {"topic": str, "known": {table: {id: lamport}, ...}}
+        Request:  JSON {"topic": str, "known": {table: {id: lamport}, ...}} + newline
         Response: line-delimited JSON, blank line = EOF
                   Last record before EOF: {"type":"lamport_map","map":{...}}
         """
+        import trio
+
         try:
-            req_raw = await stream.read(65536)
+            with trio.fail_after(30):
+                req_raw = await _read_line(stream)
             req = json.loads(req_raw.decode())
             topic = req.get("topic", "")
 
@@ -825,7 +913,7 @@ class P2PNetwork:
                         )
                         + "\n"
                     )
-                    await stream.write(line.encode())
+                    await _write_all(stream, line.encode())
                     sent += 1
 
             # Users: plaintext + signed, composite key in id field
@@ -843,12 +931,13 @@ class P2PNetwork:
                     )
                     + "\n"
                 )
-                await stream.write(line.encode())
+                await _write_all(stream, line.encode())
                 sent += 1
 
             # Send own lamport map for bidirectional delta
             my_map = get_lamport_map(self._db, self._group_id)
-            await stream.write((json.dumps({"type": "lamport_map", "map": my_map}) + "\n").encode())
+            map_line = json.dumps({"type": "lamport_map", "map": my_map}) + "\n"
+            await _write_all(stream, map_line.encode())
 
             await stream.write(b"\n")  # EOF
             logger.info("History: served %d records", sent)
@@ -892,7 +981,7 @@ class P2PNetwork:
                 return
             my_map = get_lamport_map(self._db, self._group_id)
             req = json.dumps({"topic": self.topic_id, "known": my_map})
-            await stream.write(req.encode())
+            await _write_all(stream, req.encode() + b"\n")
 
             buf = b""
             counts = dict.fromkeys(
@@ -934,7 +1023,7 @@ class P2PNetwork:
 
                             ud = pkt.get("user_data", {})
                             user = User.from_wire_dict(ud)
-                            if _verify(
+                            if self._is_acceptable(user) and _verify(
                                 user.canonical_bytes(), pkt.get("signature", ""), user.public_key
                             ):
                                 self.callbacks.on_user_received(user)
