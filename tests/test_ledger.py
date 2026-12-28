@@ -1,128 +1,94 @@
-from dataclasses import dataclass, field
+import random
 
-from ledger import (
-    balance_summary,
-    compute_balances,
-    compute_settlements,
-    ledger_cache_key,
+import pytest
+
+from ledger import SplitError, Transfer, compute_balances, split, suggest_settlements
+from records import SPLIT_AMOUNTS, SPLIT_EQUAL, SPLIT_PERCENT, SPLIT_SHARES, Settlement
+from tests.helpers import Person, expense, new_store
+
+A, B, C = b"a" * 32, b"b" * 32, b"c" * 32
+
+
+def _amounts(*args):
+    return {s.who: s.amount for s in split(*args)}
+
+
+def test_spare_cents_depend_on_the_expense():
+    seen = set()
+    for i in range(3):
+        amounts = _amounts(1000, SPLIT_EQUAL, dict.fromkeys((A, B, C), 1), i.to_bytes(8) + bytes(8))
+        assert sorted(amounts.values()) == [333, 333, 334]
+        seen.add(max(amounts, key=lambda k: amounts[k]))
+    assert seen == {A, B, C}
+
+
+@pytest.mark.parametrize(
+    "mode, parts, expected",
+    [
+        (SPLIT_AMOUNTS, {A: 900, B: 100, C: 0}, {A: 900, B: 100, C: 0}),
+        (SPLIT_PERCENT, {A: 2_500, B: 7_500}, {A: 250, B: 750}),
+        (SPLIT_SHARES, {A: 1, B: 3}, {A: 250, B: 750}),
+        (SPLIT_SHARES, {A: 0, B: 3}, {A: 0, B: 1000}),
+    ],
 )
+def test_modes(mode, parts, expected):
+    assert _amounts(1000, mode, parts, bytes(16)) == expected
 
 
-@dataclass
-class FakeSplit:
-    debtor_key: str
-    amount: int
-    payer_key: str
+def test_every_split_adds_up():
+    rng = random.Random(1)
+    for _ in range(500):
+        people = [bytes([i]) * 32 for i in range(rng.randint(1, 12))]
+        amount = rng.randint(1, 10**6)
+        shares = {p: rng.randint(0, 9) for p in people} | {people[0]: 1}
+        for mode, parts in ((SPLIT_EQUAL, dict.fromkeys(people, 1)), (SPLIT_SHARES, shares)):
+            result = split(amount, mode, parts, rng.randbytes(16))
+            assert sum(s.amount for s in result) == amount
+            assert min(s.amount for s in result) >= 0
 
 
-@dataclass
-class FakeExpense:
-    id: str
-    author_pubkey: str
-    amount: int
-    splits: list = field(default_factory=list)
-    is_deleted: int = 0
-    timestamp: int = 0
-    lamport_clock: int = 0
+@pytest.mark.parametrize(
+    "mode, parts",
+    [
+        (SPLIT_EQUAL, {}),
+        (SPLIT_AMOUNTS, {A: 999}),
+        (SPLIT_PERCENT, {A: 9_999}),
+        (SPLIT_SHARES, {A: 0}),
+        (SPLIT_EQUAL, {i.to_bytes(32): 1 for i in range(101)}),
+    ],
+)
+def test_impossible_splits(mode, parts):
+    with pytest.raises(SplitError):
+        split(1000, mode, parts, bytes(16))
 
 
-@dataclass
-class FakeSettlement:
-    id: str
-    from_key: str
-    to_key: str
-    amount: int
-    is_deleted: int = 0
-    timestamp: int = 0
-    lamport_clock: int = 0
+def test_balances_follow_the_payer_not_the_author():
+    anna, ben = Person("Anna"), Person("Ben")
+    store = new_store(anna)
+    group = store.create_group(anna.key, "Trip", "EUR")
+    # Anna enters what Ben has paid
+    dinner = store.create(group, anna.key, expense(ben, 1000, shares={anna.me: 400, ben.me: 600}))
+    assert compute_balances(store.state(group).records()) == {ben.me: 400, anna.me: -400}
+    store.create(group, anna.key, Settlement(anna.me, ben.me, 150, 1))
+    assert compute_balances(store.state(group).records()) == {ben.me: 250, anna.me: -250}
+    store.delete(group, anna.key, dinner.key)
+    assert compute_balances(store.state(group).records()) == {ben.me: -150, anna.me: 150}
 
 
-def make_expense(payer, shares: dict, amount=None, **kw):
-    amount = amount if amount is not None else sum(shares.values())
-    exp = FakeExpense(id="e1", author_pubkey=payer, amount=amount, **kw)
-    exp.splits = [FakeSplit(debtor_key=k, amount=v, payer_key=payer) for k, v in shares.items()]
-    return exp
-
-
-def test_compute_balances_single_expense_split_two_ways():
-    # Alice pays 1000, split equally between Alice and Bob (500 each)
-    exp = make_expense("alice", {"alice": 500, "bob": 500}, amount=1000)
-    bal = compute_balances([exp])
-    assert bal["alice"] == 500  # paid 1000, owes 500 -> net +500
-    assert bal["bob"] == -500  # owes 500, paid nothing -> net -500
-
-
-def test_compute_balances_ignores_deleted_expenses():
-    exp = make_expense("alice", {"alice": 500, "bob": 500}, amount=1000, is_deleted=1)
-    bal = compute_balances([exp])
-    assert bal == {}
-
-
-def test_compute_balances_settlement_reduces_debt():
-    exp = make_expense("alice", {"alice": 500, "bob": 500}, amount=1000)
-    settlement = FakeSettlement(id="s1", from_key="bob", to_key="alice", amount=500)
-    bal = compute_balances([exp], [settlement])
-    assert bal["alice"] == 0
-    assert bal["bob"] == 0
-
-
-def test_compute_balances_ignores_deleted_settlements():
-    exp = make_expense("alice", {"alice": 500, "bob": 500}, amount=1000)
-    settlement = FakeSettlement(id="s1", from_key="bob", to_key="alice", amount=500, is_deleted=1)
-    bal = compute_balances([exp], [settlement])
-    assert bal["alice"] == 500
-    assert bal["bob"] == -500
-
-
-def test_balance_summary():
-    balances = {"me": 300, "alice": -100, "bob": -200}
-    summary = balance_summary("me", balances)
-    # owes_total/owed_total summarize *everyone else's* balances, not a
-    # pairwise relation to "me" — alice+bob's combined debt is 300, nobody
-    # else is in credit.
-    assert summary == {"net": 300, "owes_total": 300, "owed_total": 0}
-
-    # From alice's perspective: she owes 100, is owed nothing else relevant
-    summary_alice = balance_summary("alice", balances)
-    assert summary_alice["net"] == -100
-    assert summary_alice["owed_total"] == 300  # "me" is owed 300
-    assert summary_alice["owes_total"] == 200  # "bob" owes 200
-
-
-def test_compute_settlements_minimizes_transfers():
-    # alice owed 700, bob owes 300, carol owes 400
-    balances = {"alice": 700, "bob": -300, "carol": -400}
-    settlements = compute_settlements(balances)
-    assert len(settlements) == 2
-    total_to_alice = sum(s.amount for s in settlements if s.creditor == "alice")
-    assert total_to_alice == 700
-    for s in settlements:
-        assert s.debtor in ("bob", "carol")
-        assert s.creditor == "alice"
-
-
-def test_compute_settlements_empty_when_balanced():
-    assert compute_settlements({"alice": 0, "bob": 0}) == []
-
-
-def test_compute_settlements_odd_remainder_split():
-    # Classic case: 3-way equal split of an odd amount, one owed, two owe
-    balances = {"alice": 2, "bob": -1, "carol": -1}
-    settlements = compute_settlements(balances)
-    assert sum(s.amount for s in settlements) == 2
-    assert all(s.creditor == "alice" for s in settlements)
-
-
-def test_ledger_cache_key_changes_when_state_changes():
-    exp1 = make_expense("alice", {"alice": 500, "bob": 500}, amount=1000, timestamp=1)
-    key1 = ledger_cache_key([exp1])
-    exp1.lamport_clock = 5
-    key2 = ledger_cache_key([exp1])
-    assert key1 != key2
-
-
-def test_ledger_cache_key_stable_for_same_state():
-    exp1 = make_expense("alice", {"alice": 500, "bob": 500}, amount=1000, timestamp=1)
-    exp2 = make_expense("alice", {"alice": 500, "bob": 500}, amount=1000, timestamp=1)
-    exp2.id = exp1.id
-    assert ledger_cache_key([exp1]) == ledger_cache_key([exp2])
+def test_suggestions_settle_everything():
+    assert suggest_settlements({}) == []
+    assert suggest_settlements({A: 0}) == []
+    assert suggest_settlements({A: 50, B: -30, C: -20}) == [
+        Transfer(B, A, 30),
+        Transfer(C, A, 20),
+    ]
+    rng = random.Random(1)
+    for _ in range(100):
+        balances = {bytes([i]) * 32: rng.randint(-1000, 1000) for i in range(8)}
+        balances[A] = -sum(balances.values())
+        result = suggest_settlements(balances)
+        assert len(result) <= 8
+        for t in result:
+            balances[t.debtor] += t.amount
+            balances[t.creditor] -= t.amount
+        assert not any(balances.values())

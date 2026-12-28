@@ -2,33 +2,53 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Currency Module
+Currencies, amounts and exchange rates.
 
-Exchange rates are fetched from a free API and cached locally
-in SQLite. In offline mode the last known rates are used.
+Amounts are integers in the smallest unit of their currency (cents). Text is
+translated directly into integers and rates are decimal numbers, so no amount
+ever passes through a float.
 
-Refresh strategy: randomized intervals
-  - Base interval: 6 hours
-  - Jitter: +/- 0-3 hours (random)
-  -> Prevents all nodes from querying the API simultaneously
-
-API: open.er-api.com - free, no API key required.
-Fallback: exchangerate-api.com (if primary API unreachable)
+Rates come from open.er-api.com (free, no API key), at most every 12 hours, and
+are kept for offline use. An expense stores the rate it was converted with and
+is never converted again.
 """
 
 import json
 import logging
-import math
-import random
-import sqlite3
+import re
 import time
-import urllib.error
 import urllib.request
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from storage import Store
 
 logger = logging.getLogger(__name__)
 
-# All commonly supported currencies
-SUPPORTED_CURRENCIES = [
+# Digits after the decimal point: ISO 4217, list of 2026-09-17, without codes
+# that have no minor unit.
+#
+# NEVER move or remove a code, even if ISO does: stored amounts are integers in
+# the smallest unit and would change their value. Only add new codes.
+_CODES = {
+    0: "BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF",
+    2: """
+        AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BMD BND BOB BOV BRL BSD
+        BTN BWP BYN BZD CAD CDF CHE CHF CHW CNY COP COU CRC CUP CVE CZK DKK DOP
+        DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GTQ GYD HKD HNL HTG HUF
+        IDR ILS INR IRR JMD KES KGS KHR KPW KYD KZT LAK LBP LKR LRD LSL MAD MDL
+        MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR
+        NZD PAB PEN PGK PHP PKR PLN QAR RON RSD RUB SAR SBD SCR SDG SEK SGD SHP
+        SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TOP TRY TTD TWD TZS UAH USD
+        USN UYU UZS VED VES WST XAD XCD XCG YER ZAR ZMW ZWG""",
+    3: "BHD IQD JOD KWD LYD OMR TND",
+    4: "CLF UYW",
+}
+DECIMALS = {code: digits for digits, codes in _CODES.items() for code in codes.split()}
+
+# Shown first when choosing a currency
+_COMMON = [
     "EUR",
     "USD",
     "GBP",
@@ -44,175 +64,48 @@ SUPPORTED_CURRENCIES = [
     "CZK",
     "HUF",
     "RON",
-    "BGN",
     "TRY",
-    "BRL",
-    "MXN",
-    "INR",
-    "KRW",
-    "SGD",
-    "HKD",
-    "NZD",
 ]
+CURRENCIES = _COMMON + sorted(DECIMALS.keys() - set(_COMMON))
 
-# Refresh interval
-_BASE_INTERVAL_SEC = 6 * 3600  # 6 hour base
-_MAX_JITTER_SEC = 3 * 3600  # +/- 3 hour jitter
-
-_API_URLS = [
-    "https://open.er-api.com/v6/latest/{base}",
-    "https://api.exchangerate-api.com/v4/latest/{base}",
-]
+MAX_AGE = 12 * 3600  # seconds
+_API_URL = "https://open.er-api.com/v6/latest/{base}"
+_RATE_DIGITS = 10  # significant digits of a stored rate
 
 
 # ---------------------------------------------------------------------------
-# Fetch
-#
-# The exchange_rates table (base, target, rate, fetched_at, next_fetch) is
-# created by storage.init_db() — see storage.py's _DDL.
+# Amounts
 # ---------------------------------------------------------------------------
 
 
-def _next_fetch_time() -> int:
-    """Next fetch time with random jitter."""
-    jitter = random.randint(0, _MAX_JITTER_SEC)
-    return int(time.time()) + _BASE_INTERVAL_SEC + jitter
-
-
-def fetch_rates_online(base: str) -> dict[str, float] | None:
+def parse_amount(text: str, currency: str) -> int:
     """
-    Fetches current rates from the API.
-    Returns a dict {target: rate} or None on error.
+    Text to the smallest unit. Comma and point are decimal separators;
+    thousands separators, signs and surplus digits are refused. ValueError if
+    invalid. Zero is allowed, since a person's share may be zero.
     """
-    base = base.upper()
-    for url_tmpl in _API_URLS:
-        url = url_tmpl.format(base=base)
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "SplitP2P/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode())
-
-            # open.er-api.com returns {"rates": {...}}
-            # exchangerate-api.com returns {"rates": {...}} as well
-            rates = data.get("rates") or data.get("conversion_rates")
-            if rates and isinstance(rates, dict):
-                logger.info(
-                    "Rates for %s fetched from %s (%d target currencies)", base, url, len(rates)
-                )
-                return {k.upper(): float(v) for k, v in rates.items()}
-        except urllib.error.URLError as e:
-            logger.warning("API %s unreachable: %s", url, e)
-        except Exception as e:
-            logger.warning("Error fetching rates from %s: %s", url, e)
-
-    logger.error("All APIs failed - staying offline")
-    return None
+    digits = DECIMALS[currency]
+    match = re.fullmatch(r"([0-9]+)(?:[.,]([0-9]+))?", text.strip())
+    fraction = (match[2] or "") if match else ""
+    if not match or len(fraction) > digits or len(match[1]) > 13:
+        raise ValueError(f"not an amount in {currency}: {text!r}")
+    return int(match[1] + fraction.ljust(digits, "0"))
 
 
-# ---------------------------------------------------------------------------
-# Cache (SQLite)
-# ---------------------------------------------------------------------------
+def format_amount(amount: int, currency: str) -> str:
+    """1250 EUR -> "12.50"."""
+    digits = DECIMALS.get(currency)
+    if digits is None:  # an original currency that a newer version knows
+        return f"{amount} (smallest unit)"
+    sign, text = "-" if amount < 0 else "", str(abs(amount)).rjust(digits + 1, "0")
+    if not digits:
+        return sign + text
+    return f"{sign}{text[:-digits]}.{text[-digits:]}"
 
 
-def save_rates(db: sqlite3.Connection, base: str, rates: dict[str, float]) -> None:
-    """Saves exchange rates to the database."""
-    now = int(time.time())
-    next_time = _next_fetch_time()
-    base = base.upper()
-
-    db.executemany(
-        """INSERT OR REPLACE INTO exchange_rates
-           (base, target, rate, fetched_at, next_fetch)
-           VALUES (?, ?, ?, ?, ?)""",
-        [(base, target.upper(), rate, now, next_time) for target, rate in rates.items()],
-    )
-    db.commit()
-    logger.debug(
-        "Rates for %s saved (next fetch ~%s)",
-        base,
-        time.strftime("%H:%M", time.localtime(next_time)),
-    )
-
-
-def load_rates(db: sqlite3.Connection, base: str) -> dict[str, float]:
-    """Loads cached exchange rates from the database."""
-    rows = db.execute(
-        "SELECT target, rate FROM exchange_rates WHERE base = ?",
-        (base.upper(),),
-    ).fetchall()
-    return {r["target"]: r["rate"] for r in rows}
-
-
-def rates_need_refresh(db: sqlite3.Connection, base: str) -> bool:
-    """True if cached rates are stale or missing."""
-    row = db.execute(
-        "SELECT MIN(next_fetch) as nf FROM exchange_rates WHERE base = ?",
-        (base.upper(),),
-    ).fetchone()
-    if not row or row["nf"] is None:
-        return True
-    return time.time() >= row["nf"]
-
-
-def rates_age_str(db: sqlite3.Connection, base: str) -> str:
-    """Human-readable age of cached rates, e.g. '2h 14m ago'."""
-    row = db.execute(
-        "SELECT MAX(fetched_at) as fa FROM exchange_rates WHERE base = ?",
-        (base.upper(),),
-    ).fetchone()
-    if not row or row["fa"] is None:
-        return "never updated"
-    age = int(time.time()) - row["fa"]
-    if age < 60:
-        return "just now"
-    if age < 3600:
-        return f"{age // 60}m ago"
-    h, m = divmod(age // 60, 60)
-    return f"{h}h {m}m ago" if m else f"{h}h ago"
-
-
-# ---------------------------------------------------------------------------
-# High-level: get rates (cache or online)
-# ---------------------------------------------------------------------------
-
-
-def get_rates(db: sqlite3.Connection, base: str) -> dict[str, float]:
-    """
-    Returns current exchange rates.
-    Fetches online if cache is stale/empty, otherwise uses cache.
-    Falls back to cache if online fetch fails.
-    """
-    base = base.upper()
-    if rates_need_refresh(db, base):
-        logger.info("Rates for %s stale - fetching online...", base)
-        fresh = fetch_rates_online(base)
-        if fresh:
-            save_rates(db, base, fresh)
-            return fresh
-        else:
-            logger.warning("Online fetch failed - using cache")
-
-    cached = load_rates(db, base)
-    if cached:
-        return cached
-
-    logger.error("No rates for %s available (neither online nor cache)", base)
-    return {}
-
-
-def force_refresh(db: sqlite3.Connection, base: str) -> bool:
-    """
-    Forces an immediate online fetch.
-    Returns True if successful.
-    """
-    fresh = fetch_rates_online(base)
-    if fresh:
-        save_rates(db, base, fresh)
-        return True
-    return False
+def major(amount: int, currency: str) -> float:
+    """For charts only."""
+    return amount / 10 ** DECIMALS[currency]
 
 
 # ---------------------------------------------------------------------------
@@ -220,42 +113,83 @@ def force_refresh(db: sqlite3.Connection, base: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def exchange_rate(from_currency: str, to_currency: str, rates: dict[str, float]) -> float | None:
+def _plain(value: Decimal) -> str:
+    """Without exponent and trailing zeros, at most 20 characters."""
+    rounded = Decimal(f"{value:.{_RATE_DIGITS - 1}e}")
+    text = f"{rounded:f}"
+    text = text[:20]
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def exchange_rate(source: str, target: str, rates: dict[str, str]) -> str | None:
     """
-    How much one unit of from_currency is worth in to_currency, unrounded.
-
-    rates must be relative to a base currency
-    (i.e. rates["EUR"] = EUR/base rate).
-
-    Returns None if either rate is unknown.
+    How much one unit of `source` is worth in `target`, as a decimal number.
+    `rates` must be those of `target`. None if unknown.
     """
-    fc = from_currency.upper()
-    tc = to_currency.upper()
-    if fc == tc:
-        return 1.0
-    if rates.get(fc) and rates.get(tc):
-        return rates[tc] / rates[fc]  # from → base → to
-    logger.warning("Rate %s->%s not available", fc, tc)
-    return None
+    if source == target:
+        return "1"
+    try:
+        return _plain(1 / Decimal(rates[source]))
+    except (KeyError, ArithmeticError):
+        return None
 
 
-def convert(
-    amount: float, from_currency: str, to_currency: str, rates: dict[str, float]
-) -> float | None:
-    """Converts an amount, rounded to 2 decimals. None if a rate is unknown."""
-    rate = exchange_rate(from_currency, to_currency, rates)
-    return None if rate is None else round(amount * rate, 2)
+def parse_rate(text: str) -> str:
+    """A rate typed by the user, in the form it is stored. ValueError if invalid."""
+    text = text.strip().replace(",", ".")
+    if not re.fullmatch(r"[0-9]{1,10}(\.[0-9]{1,12})?", text) or not Decimal(text):
+        raise ValueError(f"not a rate: {text!r}")
+    return _plain(Decimal(text))
 
 
-def rate_str(rate: float) -> str:
-    """4 decimals, or more for small rates: 0.9234, but 0.006135 (JPY in EUR)."""
-    decimals = 4 if rate >= 0.1 or rate <= 0 else 3 - math.floor(math.log10(rate))
-    return f"{rate:.{decimals}f}"
+def convert(amount: int, source: str, target: str, rate: str) -> int:
+    """Smallest unit to smallest unit, rounded half up."""
+    shift = DECIMALS[target] - DECIMALS[source]
+    exact = (Decimal(amount) * Decimal(rate)).scaleb(shift)
+    return int(exact.to_integral_value(ROUND_HALF_UP))
 
 
-def format_rate(from_currency: str, to_currency: str, rates: dict[str, float]) -> str:
-    """Human-readable rate display, e.g. '1 USD = 0.9234 EUR'."""
-    rate = exchange_rate(from_currency, to_currency, rates)
-    if rate is None:
-        return f"{from_currency} -> {to_currency}: unknown"
-    return f"1 {from_currency} = {rate_str(rate)} {to_currency}"
+# ---------------------------------------------------------------------------
+# Exchange rates
+# ---------------------------------------------------------------------------
+
+
+def _fetch(base: str) -> dict[str, str] | None:
+    try:
+        request = urllib.request.Request(
+            _API_URL.format(base=base), headers={"User-Agent": "SplitP2P/1.0"}
+        )
+        with urllib.request.urlopen(request, timeout=8) as response:
+            data = json.loads(response.read(), parse_float=Decimal)
+        rates = {c: Decimal(r) for c, r in data["rates"].items() if c in DECIMALS}
+        return {c: _plain(r) for c, r in rates.items() if r > 0}
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, InvalidOperation) as e:
+        logger.warning("Exchange rates not available: %s", e)
+        return None
+
+
+def load_rates(store: "Store", base: str, force: bool = False) -> tuple[dict[str, str], bool]:
+    """
+    Stored rates, or new ones if they are too old. May take some seconds.
+    The second value is False if new ones were needed but not available.
+    """
+    rates, fetched_at = store.rates(base)
+    if not force and fetched_at is not None and 0 <= time.time() - fetched_at < MAX_AGE:
+        return rates, True
+    fresh = _fetch(base)
+    if fresh:
+        store.save_rates(base, fresh, int(time.time()))
+        return fresh, True
+    return rates, False
+
+
+def age_text(fetched_at: int | None) -> str:
+    if fetched_at is None:
+        return "never updated"
+    minutes = max(0, int(time.time()) - fetched_at) // 60
+    if minutes < 1:
+        return "just now"
+    hours, rest = divmod(minutes, 60)
+    if not hours:
+        return f"{rest}m ago"
+    return f"{hours}h {rest}m ago" if rest else f"{hours}h ago"

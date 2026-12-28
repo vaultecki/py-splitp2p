@@ -1,4 +1,5 @@
-import socket
+import random
+import struct
 from types import SimpleNamespace
 
 import multiaddr
@@ -8,6 +9,7 @@ from libp2p.peer.id import ID
 from libp2p.peer.peerinfo import PeerInfo
 
 import discovery
+from crypto import GroupKeys
 
 
 def make_id() -> ID:
@@ -16,15 +18,6 @@ def make_id() -> ID:
 
 def addrs(*texts):
     return [multiaddr.Multiaddr(t) for t in texts]
-
-
-def test_group_dht_key_is_a_multihash_depending_on_key_and_topic():
-    key = discovery.group_dht_key(b"k" * 32, "t")
-    assert len(key) == 34
-    assert key[:2] == b"\x12\x20"
-    assert key == discovery.group_dht_key(b"k" * 32, "t")
-    assert key != discovery.group_dht_key(b"x" * 32, "t")
-    assert key != discovery.group_dht_key(b"k" * 32, "t2")
 
 
 def test_dialable_keeps_only_tcp_on_public_ips():
@@ -43,39 +36,57 @@ def test_dialable_keeps_only_tcp_on_public_ips():
     assert [str(a) for a in result] == ["/ip4/8.8.8.8/tcp/4001", "/ip6/2606:4700::1/tcp/4001"]
 
 
-def _service(peer_id: str, group_tag: bytes, *ips: str, port=8001):
-    return SimpleNamespace(
-        properties={b"id": peer_id.encode(), b"group": group_tag},
-        port=port,
-        addresses=[socket.inet_aton(ip) for ip in ips],
-    )
+def test_mdns_packets_can_be_read_again():
+    query = discovery.mdns_query()
+    assert discovery.is_mdns_query(query)
+    assert discovery.mdns_addresses(query) == []
+    addresses = ["/ip4/192.168.1.2/tcp/4001/p2p/abc", "/ip4/10.0.0.1/tcp/4001/p2p/abc"]
+    response = discovery.mdns_response([*addresses, "x" * 300])
+    assert not discovery.is_mdns_query(response)
+    assert discovery.mdns_addresses(response) == addresses
 
 
-def test_lan_discovery_reports_only_other_members_of_the_group():
+def test_mdns_survives_garbage():
+    packets = [discovery.mdns_query(), discovery.mdns_response(["/ip4/1.2.3.4/tcp/1"])]
+    rng = random.Random(1)
+    for packet in packets:
+        for end in range(len(packet)):
+            discovery.is_mdns_query(packet[:end])
+            discovery.mdns_addresses(packet[:end])
+        for _ in range(2_000):
+            broken = bytearray(packet)
+            for _ in range(3):
+                broken[rng.randrange(len(broken))] = rng.randrange(256)
+            discovery.is_mdns_query(bytes(broken))
+            discovery.mdns_addresses(bytes(broken))
+    # A name that points to itself
+    loop = struct.pack(">6H", 0, 0, 1, 0, 0, 0) + b"\xc0\x0c" + bytes(4)
+    assert not discovery.is_mdns_query(loop)
+
+
+def test_mdns_query_for_another_service_is_ignored():
+    name = discovery._encode_name(["_ipp", "_tcp", "local"])
+    packet = struct.pack(">6H", 0, 0, 1, 0, 0, 0) + name + struct.pack(">2H", 12, 1)
+    assert not discovery.is_mdns_query(packet)
+
+
+def test_lan_discovery_reports_others_at_the_address_they_sent_from():
     found: list[PeerInfo] = []
     own, other = str(make_id()), str(make_id())
-    lan = discovery.LanDiscovery(own, 8000, "topic", found.append)
-    tag = lan._group_tag
-
-    lan.handle_service(None)
-    lan.handle_service(_service(own, tag, "192.168.1.2"))
-    lan.handle_service(_service(other, b"other-group", "192.168.1.3"))
-    lan.handle_service(SimpleNamespace(properties={b"id": other.encode()}, port=1, addresses=[]))
+    lan = discovery.LanDiscovery(own, 8000, found.append)
+    lan.handle_response(discovery.mdns_response([f"/ip4/10.0.0.1/tcp/1/p2p/{own}"]), "10.0.0.1")
+    lan.handle_response(discovery.mdns_response(["nonsense", "/ip4/1.2.3.4/tcp/1"]), "10.0.0.1")
     assert found == []
-
-    lan.handle_service(_service(other, tag, "192.168.1.3", "10.8.0.2"))
+    response = discovery.mdns_response(
+        [
+            f"/ip4/172.17.0.1/tcp/8001/p2p/{other}",
+            f"/ip4/172.17.0.1/udp/8001/quic-v1/p2p/{other}",
+            f"/ip6/fe80::1/tcp/8001/p2p/{other}",
+        ]
+    )
+    lan.handle_response(response, "192.168.1.3")
     assert str(found[0].peer_id) == other
-    assert [str(a) for a in found[0].addrs] == [
-        "/ip4/192.168.1.3/tcp/8001",
-        "/ip4/10.8.0.2/tcp/8001",
-    ]
-
-
-def test_lan_service_info_announces_all_lan_addresses(monkeypatch):
-    monkeypatch.setattr(discovery, "lan_ipv4_addresses", lambda: ["192.168.1.2", "10.8.0.1"])
-    info = discovery.LanDiscovery("id", 8003, "topic", lambda i: None)._service_info()
-    assert info.port == 8003
-    assert [socket.inet_ntoa(a) for a in info.addresses] == ["192.168.1.2", "10.8.0.1"]
+    assert [str(a) for a in found[0].addrs] == ["/ip4/192.168.1.3/tcp/8001"]
 
 
 class FakeDht:
@@ -98,19 +109,18 @@ class FakeDht:
 
 
 def test_dht_lookup_finds_the_closest_living_nodes(monkeypatch):
-    key = discovery.group_dht_key(b"k" * 32, "t")
+    key = GroupKeys(b"k" * 32, "EUR").dht_multihash(20_000)
     dht = FakeDht(key)
     host = SimpleNamespace(get_id=make_id)
     lookup = discovery.InternetDiscovery.__new__(discovery.InternetDiscovery)
     lookup._host = host  # type: ignore[assignment]
-    lookup._key = key
-    lookup._dialed = set()
+    lookup.dialed = set()
     lookup._routing = SimpleNamespace(_query_peer_for_closest=dht.closest)  # type: ignore[assignment]
     monkeypatch.setattr(lookup, "_use_dialable_addrs", lambda p: True)
     ranked = sorted(dht.nodes, key=lambda p: discovery.dht_distance(key, p))
     start = [p for p in reversed(ranked) if p not in dht.dead][:2]
 
-    result = trio.run(lookup._closest_nodes, start)
+    result = trio.run(lookup._closest_nodes, key, start)
 
     assert result == [p for p in ranked if p not in dht.dead][: discovery.DHT_CLOSEST]
     assert len(dht.asked) == len(set(dht.asked))

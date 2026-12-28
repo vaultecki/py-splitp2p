@@ -8,23 +8,19 @@ version = "0.1.0"
 description = "Decentralized, serverless expense splitting over libp2p — Tkinter prototype"
 requires-python = ">=3.12"
 dependencies = [
-    "pynacl>=1.5",          # Ed25519 signing, SecretBox (XSalsa20-Poly1305)
-    "libp2p>=0.6.0,<0.7",   # GossipSub, DHT, UPnP, noise transport. discovery.py uses
-                            # non-public parts of 0.6, so check it before upgrading.
-                            # network.py targets the >=0.6 API (host.run() as an
-                            # async context manager, GossipSub() requiring explicit
-                            # protocols/degree args) — older 0.1.x releases will not work
+    "pynacl>=1.5",          # Ed25519 signatures, XChaCha20-Poly1305
+    "libp2p>=0.6.0,<0.7",   # Connections, DHT, UPnP. network.py and discovery.py use
+                            # non-public parts of 0.6, so check them before upgrading.
     "multiaddr>=0.0.9",     # peer addresses, resolving the IPFS bootstrap nodes
-    "zeroconf>=0.130",      # finding peers in the local network (mDNS)
     "qrcode[pil]>=7.4",     # QR code display (requires Pillow)
     "opencv-python>=4.8",   # QR code scanning via camera or image file
                             # Without this: text import only
-    "Pillow>=10.0",         # Inline attachment preview (JPG, PNG, GIF, WEBP)
+    "Pillow>=10.0",         # Attachments: preview, scaling, removing metadata
     "matplotlib>=3.7",      # Balance charts
     "fpdf2>=2.7",           # PDF export; CSV export works without this
 ]
 # Stdlib (no install needed): tkinter (Debian/Ubuntu: sudo apt install python3-tk),
-# sqlite3, urllib, threading, uuid
+# sqlite3, urllib, threading
 
 [project.optional-dependencies]
 dev = [
@@ -38,16 +34,26 @@ dev = [
 
 [tool.setuptools]
 py-modules = [
+    "attachments",
     "config_manager",
     "crypto",
     "currency",
+    "dialogs",
     "discovery",
     "gui",
+    "invite",
     "ledger",
     "main",
-    "models",
+    "messages",
     "network",
+    "records",
+    "reports",
+    "state",
     "storage",
+    "sync",
+    "views",
+    "widgets",
+    "wire",
 ]
 
 [tool.ruff]
@@ -89,5 +95,5 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 addopts = "-m 'not smoke'"
 markers = [
-    "smoke: full live-app smoke test (real P2P networking, hits the internet, ~10s). Run explicitly with `pytest -m smoke`.",
+    "smoke: the real app syncing with a second device over the real network, fetches exchange rates, ~10s. Run explicitly with `pytest -m smoke`.",
 ]
