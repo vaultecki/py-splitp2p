@@ -14,12 +14,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, ClassVar
 
-import currency
-import views
-from currency import format_amount
-from ledger import compute_balances
-from records import Expense, Settlement
-from widgets import (
+from splitp2p import currency, views
+from splitp2p.currency import format_amount
+from splitp2p.ledger import compute_balances
+from splitp2p.records import Expense, Settlement
+from splitp2p.widgets import (
     AMBER,
     BG,
     BLUE,

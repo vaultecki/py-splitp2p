@@ -19,9 +19,9 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import views
-from attachments import EXTENSIONS, AttachmentError, FileStore
-from currency import (
+from splitp2p import views
+from splitp2p.attachments import EXTENSIONS, AttachmentError, FileStore
+from splitp2p.currency import (
     ATTRIBUTION,
     ATTRIBUTION_URL,
     CURRENCIES,
@@ -32,10 +32,10 @@ from currency import (
     parse_amount,
     parse_rate,
 )
-from invite import MAX_NAME as MAX_GROUP_NAME
-from invite import Invite, InviteError
-from ledger import SplitError, split
-from records import (
+from splitp2p.invite import MAX_NAME as MAX_GROUP_NAME
+from splitp2p.invite import Invite, InviteError
+from splitp2p.ledger import SplitError, split
+from splitp2p.records import (
     CATEGORIES,
     MAX_AMOUNT,
     MAX_ATTACHMENTS,
@@ -53,8 +53,8 @@ from records import (
     clean,
     is_line,
 )
-from storage import GroupInfo, StoreError
-from widgets import (
+from splitp2p.storage import GroupInfo, StoreError
+from splitp2p.widgets import (
     AMBER,
     BG,
     BLUE,
@@ -88,7 +88,7 @@ from widgets import (
 )
 
 if TYPE_CHECKING:
-    from gui import App
+    from splitp2p.gui import App
 
 INVITE_WARNING = "Anyone who has this code can read all of the group's expenses."
 

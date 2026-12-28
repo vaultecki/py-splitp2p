@@ -3,8 +3,8 @@
 
 import pytest
 
-import crypto
-from crypto import CryptoError, GroupKeys
+from splitp2p import crypto
+from splitp2p.crypto import CryptoError, GroupKeys
 
 
 def test_private_key_round_trip():

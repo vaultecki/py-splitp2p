@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import queue
 import threading
 import tkinter as tk
@@ -23,14 +22,13 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import currency
-import network as net
-import sync
-import views
-from attachments import FileStore
-from crypto import generate_private_key, private_key_from_bytes, private_key_to_bytes
-from currency import format_amount
-from dialogs import (
+from splitp2p import currency, sync, views
+from splitp2p import network as net
+from splitp2p.attachments import FileStore
+from splitp2p.config_manager import data_dir
+from splitp2p.crypto import generate_private_key, private_key_from_bytes, private_key_to_bytes
+from splitp2p.currency import format_amount
+from splitp2p.dialogs import (
     DetailWindow,
     Dialog,
     ExpenseDialog,
@@ -41,7 +39,7 @@ from dialogs import (
     StorageSetupDialog,
     path_row,
 )
-from records import (
+from splitp2p.records import (
     CATEGORIES,
     MAX_NAME,
     Expense,
@@ -51,9 +49,9 @@ from records import (
     clean,
     is_line,
 )
-from reports import ActivityLogWindow, ChartsWindow, ExportDialog, LogEntry
-from storage import AlreadyRunningError, ForeignDatabaseError, Store, StoreError, now_ms
-from widgets import (
+from splitp2p.reports import ActivityLogWindow, ChartsWindow, ExportDialog, LogEntry
+from splitp2p.storage import AlreadyRunningError, ForeignDatabaseError, Store, StoreError, now_ms
+from splitp2p.widgets import (
     AMBER,
     BG,
     BORDER,
@@ -85,7 +83,7 @@ from widgets import (
 if TYPE_CHECKING:
     from nacl.signing import SigningKey
 
-    from invite import Invite
+    from splitp2p.invite import Invite
 
 logger = logging.getLogger(__name__)
 
@@ -96,12 +94,7 @@ SYNC_PATIENCE = 15_000  # ms until "Syncing..." gives up
 
 
 def default_paths() -> dict[str, str]:
-    home = Path.home()
-    base = (
-        home / "AppData" / "Local" / "SplitP2P"
-        if os.name == "nt"
-        else home / ".local" / "share" / "SplitP2P"
-    )
+    base = data_dir()
     return {"db_path": str(base / "splitp2p.db"), "storage_dir": str(base / "attachments")}
 
 
@@ -113,7 +106,7 @@ class App(tk.Tk):
     _network_key: SigningKey
 
     def __init__(self) -> None:
-        from config_manager import ConfigManager
+        from splitp2p.config_manager import ConfigManager
 
         super().__init__(className="SplitP2P")
         self.withdraw()
@@ -1104,7 +1097,7 @@ class ConnectDialog(Dialog):
     """
 
     def __init__(self, app: App, network: net.Network) -> None:
-        from discovery import lan_ipv4_addresses
+        from splitp2p.discovery import lan_ipv4_addresses
 
         super().__init__(app, "Connect to a device")
         self._app = app

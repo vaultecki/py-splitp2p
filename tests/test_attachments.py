@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from attachments import AttachmentError, FileStore
-from crypto import sha256
-from records import Attachment
+from splitp2p.attachments import AttachmentError, FileStore
+from splitp2p.crypto import sha256
+from splitp2p.records import Attachment
 
 
 @pytest.fixture

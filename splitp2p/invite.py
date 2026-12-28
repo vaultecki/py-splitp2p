@@ -11,9 +11,9 @@ import base64
 import re
 from dataclasses import dataclass, field
 
-from crypto import GroupKeys, sha256
-from records import clean, is_currency, is_line
-from wire import DecodeError, Reader, decode, encode
+from splitp2p.crypto import GroupKeys, sha256
+from splitp2p.records import clean, is_currency, is_line
+from splitp2p.wire import DecodeError, Reader, decode, encode
 
 PREFIX = "splitp2p://join/"
 MAX_CHARS = 2_900  # fits into a QR code

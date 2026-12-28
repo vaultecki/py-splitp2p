@@ -34,30 +34,14 @@ dev = [
     "pre-commit>=3.5",
 ]
 
+[project.gui-scripts]
+splitp2p = "splitp2p.__main__:main"
+
 [tool.setuptools]
-py-modules = [
-    "attachments",
-    "config_manager",
-    "crypto",
-    "currency",
-    "dialogs",
-    "discovery",
-    "gui",
-    "invite",
-    "ledger",
-    "main",
-    "messages",
-    "network",
-    "records",
-    "relay",
-    "reports",
-    "state",
-    "storage",
-    "sync",
-    "views",
-    "widgets",
-    "wire",
-]
+packages = ["splitp2p"]
+
+[tool.setuptools.package-data]
+splitp2p = ["icon.png"]
 
 [tool.ruff]
 target-version = "py312"

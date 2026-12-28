@@ -180,8 +180,9 @@ use. You can always enter a rate yourself.
 **Two people have the same name.** The app adds a piece of their key, for
 example "Anna · 1a2bd8e5".
 
-**Anything else.** `splitp2p.log` says more. It is in the folder from which you
-started the app, with the Flatpak in `~/.local/share/SplitP2P`. Please report problems as an
+**Anything else.** `splitp2p.log` says more. It is in `~/.local/share/SplitP2P`
+(Windows: `AppData\Local\SplitP2P` in your user folder), as is the older part,
+`splitp2p.log.1`. Please report problems as an
 [issue](https://github.com/vaultecki/py-splitp2p/issues). The log may contain
 IP addresses, so look through it before you publish it.
 

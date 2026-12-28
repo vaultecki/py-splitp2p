@@ -59,7 +59,7 @@ git clone https://github.com/vaultecki/py-splitp2p.git
 cd py-splitp2p
 python -m venv venv && source venv/bin/activate
 pip install -e .
-python main.py
+splitp2p
 ```
 
 On Windows, tkinter comes with Python, and the environment is activated with

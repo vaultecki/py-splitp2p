@@ -17,8 +17,8 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
-from crypto import hash_file, sha256
-from records import MAX_ATTACHMENT_SIZE, Attachment, clean_file_name
+from splitp2p.crypto import hash_file, sha256
+from splitp2p.records import MAX_ATTACHMENT_SIZE, Attachment, clean_file_name
 
 MAX_PIXELS = 2_000  # longest edge of an added image
 _IMAGE_FORMATS = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}

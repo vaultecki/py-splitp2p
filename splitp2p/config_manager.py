@@ -19,6 +19,13 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+def data_dir() -> Path:
+    """Where the database, the receipts and the log are, unless configured otherwise."""
+    if os.name == "nt":
+        return Path.home() / "AppData" / "Local" / "SplitP2P"
+    return Path.home() / ".local" / "share" / "SplitP2P"
+
+
 class ConfigManager:
     """
     Manages application configuration with JSON file storage.

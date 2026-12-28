@@ -35,9 +35,9 @@ from typing import TYPE_CHECKING, Any
 
 import trio
 
-import sync
-from relay import Relays, is_circuit, is_relayed
-from sync import GroupStatus, Sync
+from splitp2p import sync
+from splitp2p.relay import Relays, is_circuit, is_relayed
+from splitp2p.sync import GroupStatus, Sync
 
 if TYPE_CHECKING:
     from libp2p.abc import IHost
@@ -45,10 +45,10 @@ if TYPE_CHECKING:
     from libp2p.peer.peerinfo import PeerInfo
     from nacl.signing import SigningKey
 
-    from attachments import FileStore
-    from discovery import InternetDiscovery
-    from records import Record
-    from storage import Store
+    from splitp2p.attachments import FileStore
+    from splitp2p.discovery import InternetDiscovery
+    from splitp2p.records import Record
+    from splitp2p.storage import Store
 
 logger = logging.getLogger(__name__)
 
@@ -724,7 +724,7 @@ class Network:
         self._on_event(ConnectResult(address, error))
 
     async def _lan_discovery(self) -> None:
-        from discovery import LanDiscovery
+        from splitp2p.discovery import LanDiscovery
 
         lan = LanDiscovery(
             self.peer_id, self.port, lambda info: self._add_target(info, LAN_ADDRESS_AGE)
@@ -751,7 +751,7 @@ class Network:
 
     async def _internet_discovery(self) -> None:
 
-        from discovery import InternetDiscovery, dialable
+        from splitp2p.discovery import InternetDiscovery, dialable
 
         def is_member(peer: ID) -> bool:
             return self._sync.is_greeted(peer.to_bytes())

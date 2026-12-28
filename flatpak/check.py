@@ -5,18 +5,19 @@
 
 import importlib
 import os
-import sys
+import pkgutil
 from pathlib import Path
-
-sys.path.insert(0, "/app/share/splitp2p")
 
 import cv2
 import numpy as np
 import qrcode
 
-for path in Path("/app/share/splitp2p").glob("*.py"):
-    if path.stem != "main":
-        importlib.import_module(path.stem)
+import splitp2p
+
+modules = [m.name for m in pkgutil.iter_modules(splitp2p.__path__)]
+assert "gui" in modules
+for name in modules:
+    importlib.import_module(f"splitp2p.{name}")
 for name in ("fpdf", "libp2p", "matplotlib.backends.backend_tkagg", "nacl", "PIL.ImageTk"):
     importlib.import_module(name)
 

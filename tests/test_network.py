@@ -12,14 +12,12 @@ from typing import Any
 import pytest
 import trio
 
-import discovery
-import network
-import relay
-from attachments import FileStore
-from crypto import generate_private_key, public_key
-from network import ConnectResult, Network
-from records import Expense, Share
-from storage import Store
+from splitp2p import discovery, network, relay
+from splitp2p.attachments import FileStore
+from splitp2p.crypto import generate_private_key, public_key
+from splitp2p.network import ConnectResult, Network
+from splitp2p.records import Expense, Share
+from splitp2p.storage import Store
 
 
 def test_pick_port_uses_another_one_if_taken():

@@ -6,6 +6,8 @@ the Rust version (in German).
 
 ## Modules
 
+All in the package `splitp2p/`.
+
 | Module | Purpose |
 |--------|---------|
 | `gui.py`, `dialogs.py`, `reports.py`, `widgets.py` | Tkinter: main window, dialogs, charts/export/log, building blocks |
@@ -17,7 +19,7 @@ the Rust version (in German).
 | `sync.py` | The sync protocol as a state machine, without any sockets |
 | `network.py`, `discovery.py`, `relay.py` | libp2p node; finding devices: mDNS, DHT, UPnP; connections through relays |
 | `attachments.py` | Receipts: checking, scaling, storing |
-| `config_manager.py` | Configuration file |
+| `config_manager.py`, `__main__.py` | Configuration file; start and log file |
 
 One network node serves all groups of a device, also those not open at the
 moment. It runs in a thread of its own.

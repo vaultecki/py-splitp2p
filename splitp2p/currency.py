@@ -22,7 +22,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from storage import Store
+    from splitp2p.storage import Store
 
 logger = logging.getLogger(__name__)
 

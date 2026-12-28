@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from config_manager import ConfigManager
+from splitp2p.config_manager import ConfigManager
 
 
 def test_config_manager_creates_directory_and_starts_empty(tmp_path, monkeypatch):
@@ -37,7 +37,7 @@ def test_config_manager_get_default_and_has_key(tmp_path, monkeypatch):
 
 
 def test_config_manager_delete():
-    from config_manager import ConfigManager as CM
+    from splitp2p.config_manager import ConfigManager as CM
 
     cfg = CM.__new__(CM)
     cfg.data = {"a": 1}
@@ -77,7 +77,10 @@ def test_failed_save_keeps_previous_config(tmp_path, monkeypatch):
     cfg.set("key", "old")
     cfg.save()
     cfg.set("key", "new")
-    with patch("config_manager.os.fsync", side_effect=OSError("disk full")), pytest.raises(OSError):
+    with (
+        patch("splitp2p.config_manager.os.fsync", side_effect=OSError("disk full")),
+        pytest.raises(OSError),
+    ):
         cfg.save()
     assert ConfigManager("TestApp").get("key") == "old"
     assert [p.name for p in cfg.config_path.iterdir()] == ["config.json"]

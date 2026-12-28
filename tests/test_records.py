@@ -10,9 +10,9 @@ from typing import Any
 
 import pytest
 
-from invite import Invite, InviteError
-from messages import Hello, decode_request, encode_message
-from records import (
+from splitp2p.invite import Invite, InviteError
+from splitp2p.messages import Hello, decode_request, encode_message
+from splitp2p.records import (
     MAX_AMOUNT,
     MAX_REV,
     MEMBER_ID,
@@ -30,8 +30,8 @@ from records import (
     sign_record,
     validate,
 )
+from splitp2p.wire import DecodeError, encode
 from tests.helpers import Person, expense, new_store
-from wire import DecodeError, encode
 
 ANNA, BEN = Person("Anna"), Person("Ben")
 GROUP = b"g" * 16
@@ -118,7 +118,7 @@ def test_member_records_can_not_be_deleted():
 
 def test_unknown_kinds_are_kept():
     # A newer version of the app may add some; signed with our key here
-    from crypto import sign_payload
+    from splitp2p.crypto import sign_payload
 
     payload = _sign(GOOD).payload
     changed = payload.replace(b"\x02\x02", b"\x02\x18\x63", 1)  # field 2, kind 99

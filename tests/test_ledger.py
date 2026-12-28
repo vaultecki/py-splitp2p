@@ -5,8 +5,8 @@ import random
 
 import pytest
 
-from ledger import SplitError, Transfer, compute_balances, split, suggest_settlements
-from records import SPLIT_AMOUNTS, SPLIT_EQUAL, SPLIT_PERCENT, SPLIT_SHARES, Settlement
+from splitp2p.ledger import SplitError, Transfer, compute_balances, split, suggest_settlements
+from splitp2p.records import SPLIT_AMOUNTS, SPLIT_EQUAL, SPLIT_PERCENT, SPLIT_SHARES, Settlement
 from tests.helpers import Person, expense, new_store
 
 A, B, C = b"a" * 32, b"b" * 32, b"c" * 32
