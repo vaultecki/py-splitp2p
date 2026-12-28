@@ -218,6 +218,9 @@ class NetworkCallbacks:
     def on_history_synced(self, counts: dict) -> None:
         pass
 
+    def on_history_failed(self, peer_id: str) -> None:
+        pass
+
     def on_connect_result(self, address: str, error: str) -> None:
         """Result of connect_to_peer(); error is empty on success."""
 
@@ -1085,6 +1088,11 @@ class P2PNetwork:
     # ------------------------------------------------------------------
 
     async def _request_history(self, peer_id_str: str) -> None:
+        if not await self._fetch_history(peer_id_str):
+            self.callbacks.on_history_failed(peer_id_str)
+
+    async def _fetch_history(self, peer_id_str: str) -> bool:
+        """Returns whether the peer's answer arrived completely."""
         import trio
 
         from models import Attachment, Expense, Settlement, Split, User, UserComment
@@ -1100,17 +1108,17 @@ class P2PNetwork:
                 )
             if cs.cancelled_caught:
                 logger.warning("History stream timeout to %s", peer_id_str[:12])
-                return
+                return False
         except Exception as e:
             logger.debug("Cannot open history stream to %s: %s", peer_id_str[:12], e)
-            return
+            return False
 
         try:
             from storage import get_lamport_map
 
             if not self._db:
                 logger.warning("History request: no DB connection")
-                return
+                return False
             my_map = get_lamport_map(self._db, self._group_id)
             req = json.dumps({"topic": self.topic_id, "known": my_map})
             await _write_all(stream, req.encode() + b"\n")
@@ -1140,7 +1148,7 @@ class P2PNetwork:
                                     "server_map": server_map,
                                 }
                             )
-                        return
+                        return True
 
                     try:
                         pkt = json.loads(line.decode())
@@ -1186,14 +1194,15 @@ class P2PNetwork:
                     except Exception as e:
                         logger.warning("History parse error: %s", e)
 
-            self.callbacks.on_history_synced(counts)
-            logger.info("History: +%s from %s", counts, peer_id_str[:12])
+            # What did arrive is already stored, record by record
+            logger.warning("History from %s ended early: %s", peer_id_str[:12], counts)
 
         except Exception as e:
             logger.error("History request error from %s: %s", peer_id_str[:12], e)
         finally:
             with contextlib.suppress(Exception):
                 await stream.close()
+        return False
 
     # ------------------------------------------------------------------
     # Push delta back to server

@@ -18,6 +18,7 @@ Fallback: exchangerate-api.com (if primary API unreachable)
 
 import json
 import logging
+import math
 import random
 import sqlite3
 import time
@@ -219,14 +220,9 @@ def force_refresh(db: sqlite3.Connection, base: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def convert(
-    amount: float,
-    from_currency: str,
-    to_currency: str,
-    rates: dict[str, float],
-) -> float | None:
+def exchange_rate(from_currency: str, to_currency: str, rates: dict[str, float]) -> float | None:
     """
-    Converts an amount between two currencies.
+    How much one unit of from_currency is worth in to_currency, unrounded.
 
     rates must be relative to a base currency
     (i.e. rates["EUR"] = EUR/base rate).
@@ -235,27 +231,31 @@ def convert(
     """
     fc = from_currency.upper()
     tc = to_currency.upper()
-
     if fc == tc:
-        return round(amount, 2)
-
-    # Cross rate
-    if fc in rates and tc in rates:
-        # from → base → to
-        rate = rates[tc] / rates[fc]
-        return round(amount * rate, 2)
-
+        return 1.0
+    if rates.get(fc) and rates.get(tc):
+        return rates[tc] / rates[fc]  # from → base → to
     logger.warning("Rate %s->%s not available", fc, tc)
     return None
 
 
-def format_rate(
-    from_currency: str,
-    to_currency: str,
-    rates: dict[str, float],
-) -> str:
+def convert(
+    amount: float, from_currency: str, to_currency: str, rates: dict[str, float]
+) -> float | None:
+    """Converts an amount, rounded to 2 decimals. None if a rate is unknown."""
+    rate = exchange_rate(from_currency, to_currency, rates)
+    return None if rate is None else round(amount * rate, 2)
+
+
+def rate_str(rate: float) -> str:
+    """4 decimals, or more for small rates: 0.9234, but 0.006135 (JPY in EUR)."""
+    decimals = 4 if rate >= 0.1 or rate <= 0 else 3 - math.floor(math.log10(rate))
+    return f"{rate:.{decimals}f}"
+
+
+def format_rate(from_currency: str, to_currency: str, rates: dict[str, float]) -> str:
     """Human-readable rate display, e.g. '1 USD = 0.9234 EUR'."""
-    result = convert(1.0, from_currency, to_currency, rates)
-    if result is None:
+    rate = exchange_rate(from_currency, to_currency, rates)
+    if rate is None:
         return f"{from_currency} -> {to_currency}: unknown"
-    return f"1 {from_currency} = {result:.4f} {to_currency}"
+    return f"1 {from_currency} = {rate_str(rate)} {to_currency}"

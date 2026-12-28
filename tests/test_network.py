@@ -294,6 +294,13 @@ class RecordingCallbacks(network.NetworkCallbacks):
         self.offline = threading.Event()
         self.connect_results = []
         self.users = []
+        self.history = []
+
+    def on_history_synced(self, counts):
+        self.history.append("ok")
+
+    def on_history_failed(self, peer_id):
+        self.history.append("failed")
 
     def on_status_changed(self, online, peer_id):
         (self.online if online else self.offline).set()
@@ -374,6 +381,11 @@ def test_connect_by_ip_and_port_only(start_node):
     # A new display name reaches connected peers right away
     b.publish_member(_signed_user("Robert"))
     assert _wait_for(lambda: "Robert" in a_cb.users)
+
+    # Every history request gets an answer, also from a peer that has none for us
+    assert _wait_for(lambda: a_cb.history == b_cb.history == ["ok"])
+    b._cmd_queue.put({"cmd": "req_history_from", "peer_id": other.peer_id})
+    assert _wait_for(lambda: b_cb.history == ["ok", "failed"])
 
     b.connect_to_peer(f"127.0.0.1:{b.port}")
     b.connect_to_peer(f"127.0.0.1:{network.pick_port(20000)}")

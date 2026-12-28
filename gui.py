@@ -6,7 +6,9 @@ GUI - Decentralized expense splitting
 """
 
 import base64
+import contextlib
 import importlib.util
+import math
 import os
 import sqlite3
 import threading
@@ -910,6 +912,14 @@ class StorageSetupDialog(tk.Toplevel):
         self.destroy()
 
 
+def _parse_number(text: str) -> float:
+    """User input with "." or "," as decimal separator. ValueError if invalid."""
+    value = float(text.strip().replace(",", "."))
+    if not math.isfinite(value):
+        raise ValueError(f"not a number: {text!r}")
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Expense Dialog
 # ---------------------------------------------------------------------------
@@ -926,6 +936,7 @@ class ExpenseDialog(tk.Toplevel):
         self.own_pubkey = own_pubkey
         self.group_currency = group_currency
         self.rates = rates
+        self._expense = expense
         self.result: dict | None = None
         self._att_path: str | None = None
         self._att_data: bytes | None = None
@@ -995,22 +1006,22 @@ class ExpenseDialog(tk.Toplevel):
         self._conv_label.pack(anchor="w", pady=(2, 8))
 
         def _update_preview(*_):
-            from currency import convert, format_rate
+            from currency import format_rate
+            from models import format_amount
 
-            try:
-                amt = float(self._amount.get().replace(",", "."))
-            except ValueError:
-                self._conv_label.configure(text="")
-                return
             ic = self._input_currency.get()
+            total = self._total()
+            try:
+                _parse_number(self._amount.get())
+            except ValueError:
+                ic = self.group_currency  # nothing to convert yet
             if ic == self.group_currency:
                 self._conv_label.configure(text="")
-                return
-            converted = convert(amt, ic, self.group_currency, self.rates)
-            if converted is not None:
+            elif total is not None:
                 self._conv_label.configure(
-                    text=f"= {converted:.2f} {self.group_currency}  "
-                    f"({format_rate(ic, self.group_currency, self.rates)})"
+                    text=f"= {format_amount(total, self.group_currency)} {self.group_currency}  "
+                    f"({format_rate(ic, self.group_currency, self.rates)})",
+                    fg=AMBER,
                 )
             else:
                 self._conv_label.configure(
@@ -1085,6 +1096,8 @@ class ExpenseDialog(tk.Toplevel):
 
         self._split_frame = tk.Frame(frm, bg=BG)
         self._split_frame.pack(fill="x", pady=4)
+        self._remaining_label = _lbl(frm, "", fg=FG_DIM, font=FONT_SMALL, bg=BG)
+        self._remaining_label.pack(anchor="w")
         self._member_vars: dict[str, tk.BooleanVar] = {}
         self._amount_vars: dict[str, tk.StringVar] = {}
         self._percent_vars: dict[str, tk.StringVar] = {}
@@ -1100,6 +1113,10 @@ class ExpenseDialog(tk.Toplevel):
             )
             self._amount_vars[_pk] = tk.StringVar(value=prefill_amount)
             self._percent_vars[_pk] = tk.StringVar(value="")
+            self._member_vars[_pk].trace_add("write", self._update_remaining)
+            self._amount_vars[_pk].trace_add("write", self._update_remaining)
+        self._amount.trace_add("write", self._update_remaining)
+        self._input_currency.trace_add("write", self._update_remaining)
         self._update_splits()
 
         # Attachment
@@ -1125,6 +1142,64 @@ class ExpenseDialog(tk.Toplevel):
         btn_row.pack(fill="x")
         _ghost(btn_row, "Cancel", self.destroy).pack(side="right", padx=(6, 0))
         _btn(btn_row, "Save", self._save).pack(side="right")
+
+    def _total(self) -> int | None:
+        """
+        The entered amount in minor units of the group currency. None if it is
+        invalid or there is no exchange rate.
+        """
+        from currency import convert
+        from models import to_minor
+
+        try:
+            raw = _parse_number(self._amount.get())
+        except ValueError:
+            return None
+        cur = self._input_currency.get()
+        exp = self._expense
+        if (
+            exp
+            and exp.original_amount
+            and cur == exp.original_currency
+            and to_minor(raw, cur) == exp.original_amount
+        ):
+            # Amount not edited: keep the rate of back then, or fixing a typo
+            # in the description would change what everybody owes.
+            return exp.amount
+        converted = convert(raw, cur, self.group_currency, self.rates)
+        return None if converted is None else to_minor(converted, self.group_currency)
+
+    def _custom_amounts(self) -> dict[str, int]:
+        """Entered shares of the selected members. ValueError if one is invalid."""
+        from models import to_minor
+
+        amounts = {}
+        for m in self.members:
+            pk = _u(m)[0]
+            if self._member_vars[pk].get():
+                share = _parse_number(self._amount_vars[pk].get())
+                if share < 0:
+                    raise ValueError("negative share")
+                amounts[pk] = to_minor(share, self.group_currency)
+        return amounts
+
+    def _update_remaining(self, *_):
+        """Shows how much of the total the custom shares leave undistributed."""
+        from models import format_amount
+
+        text, color = "", FG_DIM
+        total = self._total()
+        if self._split_mode.get() == "custom" and total is not None:
+            try:
+                rest = total - sum(self._custom_amounts().values())
+            except ValueError:
+                text = "Enter a share for every selected member."
+            else:
+                word = "Too much" if rest < 0 else "Remaining"
+                text = f"{word}: {format_amount(abs(rest), self.group_currency)} "
+                text += self.group_currency
+                color = AMBER if rest else GREEN
+        self._remaining_label.configure(text=text, fg=color)
 
     def _update_splits(self):
         for w in self._split_widgets:
@@ -1180,21 +1255,22 @@ class ExpenseDialog(tk.Toplevel):
                 preview = _lbl(row, "", fg=FG_DIM, font=FONT_SMALL, bg=BG)
                 preview.pack(side="left", padx=(4, 0))
 
-                def _upd_prev(_, pv=preview, pk=_pk):
-                    try:
-                        pct = float(self._percent_vars[pk].get().replace(",", "."))
-                        raw = float(self._amount.get().replace(",", ".") or "0")
-                        ic = self._input_currency.get()
-                        if ic != self.group_currency:
-                            from currency import convert
+                def _upd_prev(*_, pv=preview, pk=_pk):
+                    from models import format_amount
 
-                            raw = convert(raw, ic, self.group_currency, self.rates) or raw
-                        pv.configure(text=f"= {raw * pct / 100:.2f} {self.group_currency}")
+                    try:
+                        pct = _parse_number(self._percent_vars[pk].get())
+                        share = round((self._total() or 0) * pct / 100)
+                        pv.configure(
+                            text=f"= {format_amount(share, self.group_currency)} "
+                            f"{self.group_currency}"
+                        )
                     except ValueError:
                         pv.configure(text="")
 
                 self._percent_vars[_pk].trace_add("write", _upd_prev)
                 self._amount.trace_add("write", _upd_prev)
+        self._update_remaining()
 
     def _pick_file(self):
         path = fd.askopenfilename(
@@ -1224,8 +1300,7 @@ class ExpenseDialog(tk.Toplevel):
 
     def _save(self):
         from crypto import hash_bytes, mime_type_from_path
-        from currency import convert
-        from models import to_minor
+        from models import format_amount, to_minor
         from storage import save_attachment_file
 
         desc = self._desc.get().strip()
@@ -1233,7 +1308,7 @@ class ExpenseDialog(tk.Toplevel):
             mb.showerror("Error", "Description is required.", parent=self)
             return
         try:
-            raw_amount = float(self._amount.get().replace(",", "."))
+            raw_amount = _parse_number(self._amount.get())
             if raw_amount <= 0:
                 raise ValueError
         except ValueError:
@@ -1242,25 +1317,23 @@ class ExpenseDialog(tk.Toplevel):
 
         input_cur = self._input_currency.get()
         original_amount = original_currency = None
-        if input_cur != self.group_currency:
-            converted = convert(raw_amount, input_cur, self.group_currency, self.rates)
-            if converted is None:
-                if not mb.askyesno(
-                    "Rate missing",
-                    f"No rate for {input_cur}->{self.group_currency}.\nUse amount unchanged?",
-                    parent=self,
-                ):
-                    return
-                amount = raw_amount
-            else:
-                original_amount, original_currency = raw_amount, input_cur
-                amount = converted
+        total = self._total()
+        if total is None:
+            if not mb.askyesno(
+                "Rate missing",
+                f"No rate for {input_cur}->{self.group_currency}.\nUse amount unchanged?",
+                parent=self,
+            ):
+                return
+            amount = to_minor(raw_amount, self.group_currency)
         else:
-            amount = raw_amount
-
-        amount = to_minor(amount, self.group_currency)
-        if original_amount is not None and original_currency:
-            original_amount = to_minor(original_amount, original_currency)
+            amount = total
+            if input_cur != self.group_currency:
+                original_amount = to_minor(raw_amount, input_cur)
+                original_currency = input_cur
+        if amount <= 0:
+            mb.showerror("Error", "Amount is too small.", parent=self)
+            return
 
         payer = next((m for m in self.members if _u(m)[1] == self._payer_var.get()), None)
         if not payer:
@@ -1279,12 +1352,11 @@ class ExpenseDialog(tk.Toplevel):
         if mode == "percent":
             try:
                 pcts = {
-                    _u(m)[0]: float(self._percent_vars[_u(m)[0]].get().replace(",", "."))
-                    for m in selected
+                    _u(m)[0]: _parse_number(self._percent_vars[_u(m)[0]].get()) for m in selected
                 }
                 total_pct = sum(pcts.values())
-                if total_pct <= 0:
-                    raise ValueError("0%")
+                if total_pct <= 0 or min(pcts.values()) < 0:
+                    raise ValueError("0% or negative")
                 if abs(total_pct - 100) > 0.01 and not mb.askyesno(
                     "Sum != 100%",
                     f"Percentages sum to {total_pct:.1f}%,\nnot 100%. Split proportionally?",
@@ -1297,15 +1369,19 @@ class ExpenseDialog(tk.Toplevel):
             split_percentages = pcts
         elif mode == "custom":
             try:
-                split_custom_amounts = {
-                    _u(m)[0]: to_minor(
-                        float(self._amount_vars[_u(m)[0]].get().replace(",", ".")),
-                        self.group_currency,
-                    )
-                    for m in selected
-                }
+                split_custom_amounts = self._custom_amounts()
             except ValueError:
                 mb.showerror("Error", "Individual amounts are invalid.", parent=self)
+                return
+            shares = sum(split_custom_amounts.values())
+            if shares != amount:
+                cur = self.group_currency
+                mb.showerror(
+                    "Error",
+                    f"The individual amounts add up to {format_amount(shares, cur)} {cur}, "
+                    f"but the expense is {format_amount(amount, cur)} {cur}.",
+                    parent=self,
+                )
                 return
 
         # The expense doesn't exist yet (no id), so we can't build a real
@@ -1436,9 +1512,10 @@ class SettlementDialog(tk.Toplevel):
 
         def _preview(*_):
             from currency import convert, format_rate
+            from models import format_amount, to_minor
 
             try:
-                amt = float(self._amount.get().replace(",", "."))
+                amt = _parse_number(self._amount.get())
             except ValueError:
                 self._conv_label.configure(text="")
                 return
@@ -1449,8 +1526,10 @@ class SettlementDialog(tk.Toplevel):
             c = convert(amt, ic, self.group_currency, self.rates)
             if c is not None:
                 self._conv_label.configure(
-                    text=f"= {c:.2f} {self.group_currency}  "
-                    f"({format_rate(ic, self.group_currency, self.rates)})"
+                    text=f"= {format_amount(to_minor(c, self.group_currency), self.group_currency)}"
+                    f" {self.group_currency}  "
+                    f"({format_rate(ic, self.group_currency, self.rates)})",
+                    fg=AMBER,
                 )
             else:
                 self._conv_label.configure(
@@ -1501,7 +1580,7 @@ class SettlementDialog(tk.Toplevel):
             return
 
         try:
-            raw = float(self._amount.get().replace(",", "."))
+            raw = _parse_number(self._amount.get())
             if raw <= 0:
                 raise ValueError
         except ValueError:
@@ -1529,6 +1608,9 @@ class SettlementDialog(tk.Toplevel):
         amount = to_minor(amount, self.group_currency)
         if orig_amount is not None and orig_currency:
             orig_amount = to_minor(orig_amount, orig_currency)
+        if amount <= 0:
+            mb.showerror("Error", "Amount is too small.", parent=self)
+            return
 
         self.result = {
             "from_key": _u(frm_m)[0],
@@ -1582,6 +1664,12 @@ class ChartsWindow(tk.Toplevel):
         def name(pk):
             return pk_to_name.get(pk, pk[:8] + "…")
 
+        from models import format_amount, from_minor
+
+        def major(minor):
+            """Amounts are stored in cents; the axes show euros."""
+            return from_minor(minor, group_currency)
+
         # Colors matching the app theme
         DARK = "#111318"
         PANEL_ = "#191c24"
@@ -1616,21 +1704,22 @@ class ChartsWindow(tk.Toplevel):
         style_ax(ax1, "Expenses by Category")
         from collections import defaultdict
 
-        by_cat: dict[str, float] = defaultdict(float)
+        by_cat: dict[str, int] = defaultdict(int)
         for e in expenses:
             by_cat[e.category] += e.amount
         if by_cat:
             cats = list(by_cat.keys())
-            vals = [by_cat[c] for c in cats]
+            vals = [major(by_cat[c]) for c in cats]
             colors = [COLS[i % len(COLS)] for i in range(len(cats))]
             bars = ax1.barh(cats, vals, color=colors, height=0.6)
+            ax1.margins(x=0.2)  # room for the amounts
             ax1.set_xlabel(group_currency, color=DIM_, fontsize=9)
             ax1.xaxis.label.set_color(DIM_)
-            for bar, val in zip(bars, vals, strict=True):
+            for bar, val in zip(bars, by_cat.values(), strict=True):
                 ax1.text(
                     bar.get_width() + max(vals) * 0.01,
                     bar.get_y() + bar.get_height() / 2,
-                    f"{val:.0f}",
+                    format_amount(val, group_currency),
                     va="center",
                     color=FG_,
                     fontsize=8,
@@ -1649,12 +1738,13 @@ class ChartsWindow(tk.Toplevel):
         if balances:
             sorted_b = sorted(balances.items(), key=lambda x: x[1])
             pks = [name(pk) for pk, _ in sorted_b]
-            bals = [b for _, b in sorted_b]
+            bals = [major(b) for _, b in sorted_b]
             bar_colors = [COLS[0] if b >= 0 else "#e05c6a" for b in bals]
             ax2.barh(pks, bals, color=bar_colors, height=0.6)
+            ax2.margins(x=0.25)
             ax2.axvline(0, color=DIM_, linewidth=0.8, linestyle="--")
             ax2.set_xlabel(group_currency, color=DIM_, fontsize=9)
-            for i, (b, _pk) in enumerate(zip(bals, pks, strict=True)):
+            for i, (b, (_pk, minor)) in enumerate(zip(bals, sorted_b, strict=True)):
                 ax2.text(
                     b
                     + (
@@ -1663,7 +1753,7 @@ class ChartsWindow(tk.Toplevel):
                         else -max(abs(v) for v in bals) * 0.02
                     ),
                     i,
-                    f"{b:+.2f}",
+                    ("+" if minor > 0 else "") + format_amount(minor, group_currency),
                     va="center",
                     ha="left" if b >= 0 else "right",
                     color=FG_,
@@ -1686,7 +1776,7 @@ class ChartsWindow(tk.Toplevel):
             total = 0
             for e in sorted_exp:
                 total += e.amount
-                cumsum.append(total)
+                cumsum.append(major(total))
             ax3.plot(dates, cumsum, color=COLS[0], linewidth=2)
             ax3.fill_between(dates, cumsum, alpha=0.15, color=COLS[0])
             ax3.set_ylabel(group_currency, color=DIM_, fontsize=9)
@@ -1732,7 +1822,7 @@ class ChartsWindow(tk.Toplevel):
             all_events.sort(key=lambda x: x[0])
             # Compute the balance step by step
             running_exp, running_set = [], []
-            pk_series: dict[str, list[int]] = {_u(m)[0]: [] for m in members}
+            pk_series: dict[str, list[float]] = {_u(m)[0]: [] for m in members}
             ts_series: Any = []
             for ts, etype, obj in all_events:
                 if etype == "expense":
@@ -1742,7 +1832,7 @@ class ChartsWindow(tk.Toplevel):
                 running = compute_balances(running_exp, running_set)
                 ts_series.append(datetime.datetime.fromtimestamp(ts))
                 for m in members:
-                    pk_series[_u(m)[0]].append(running.get(_u(m)[0], 0))
+                    pk_series[_u(m)[0]].append(major(running.get(_u(m)[0], 0)))
             if ts_series:
                 for i, m in enumerate(members):
                     series = pk_series[_u(m)[0]]
@@ -1975,11 +2065,46 @@ class ExportDialog(tk.Toplevel):
         pdf.set_auto_page_break(auto=True, margin=15)
         pdf.add_page()
 
+        # The built-in PDF fonts only know Western European characters. Use
+        # the Unicode font that comes with matplotlib (needed for the charts).
+        font, ellipsis = "Helvetica", "..."
+        cmap: Any = {}
+        with contextlib.suppress(ImportError, OSError):
+            import matplotlib
+
+            fonts = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+            pdf.add_font("DejaVu", "", fonts / "DejaVuSans.ttf")
+            pdf.add_font("DejaVu", "B", fonts / "DejaVuSans-Bold.ttf")
+            font, ellipsis = "DejaVu", "…"
+            cmap = getattr(pdf.fonts["dejavu"], "cmap", {})
+
+        def printable(text):
+            """One line of text; characters the font lacks (some emoji, CJK) become "?"."""
+            chars = []
+            for ch in " ".join(str(text).split()):
+                if ch in "\u200d\ufe0e\ufe0f":  # invisible parts of emoji
+                    continue
+                known = ord(ch) in cmap if font == "DejaVu" else ord(ch) < 256
+                chars.append(ch if known else "?")
+            return "".join(chars)
+
+        def fit(text, width):
+            """Shortens text to the width of its column in the current font."""
+            text = printable(text)
+            room = width - 2 * pdf.c_margin
+            if pdf.get_string_width(text) <= room:
+                return text
+            while text and pdf.get_string_width(text + ellipsis) > room:
+                text = text[:-1]
+            return text.rstrip() + ellipsis
+
         # Title
-        pdf.set_font("Helvetica", "B", 16)
+        pdf.set_font(font, "B", 16)
         pdf.set_text_color(0, 0, 0)
-        pdf.cell(0, 10, f"SplitP2P - {self.group_name}", new_x="LMARGIN", new_y="NEXT")
-        pdf.set_font("Helvetica", "", 9)
+        pdf.cell(
+            0, 10, fit(f"SplitP2P - {self.group_name}", pdf.epw), new_x="LMARGIN", new_y="NEXT"
+        )
+        pdf.set_font(font, "", 9)
         pdf.set_text_color(100, 100, 100)
         pdf.cell(
             0,
@@ -1991,25 +2116,26 @@ class ExportDialog(tk.Toplevel):
         pdf.ln(4)
 
         def section(title):
-            pdf.set_font("Helvetica", "B", 11)
+            pdf.set_font(font, "B", 11)
             pdf.set_text_color(30, 158, 117)
             pdf.cell(0, 8, title, new_x="LMARGIN", new_y="NEXT")
             pdf.set_text_color(0, 0, 0)
             pdf.line(pdf.get_x(), pdf.get_y(), pdf.get_x() + pdf.epw, pdf.get_y())
             pdf.ln(2)
 
-        def row(*cells, bold=False, color=(0, 0, 0)):
-            widths = [30, 55, 30, 25, 30, 35]
-            pdf.set_font("Helvetica", "B" if bold else "", 8)
+        def row(widths, *cells, bold=False, color=(0, 0, 0)):
+            pdf.set_font(font, "B" if bold else "", 8)
             pdf.set_text_color(*color)
             for txt, w in zip(cells, widths, strict=True):
-                pdf.cell(w, 6, str(txt)[:30], border=0)
+                pdf.cell(w, 6, fit(txt, w), border=0)
             pdf.ln()
             pdf.set_text_color(0, 0, 0)
 
         if self._incl_exp.get() and self.expenses:
             section("Expenses")
+            widths: tuple[int, ...] = (22, 52, 30, 34, 32, 20)  # mm
             row(
+                widths,
                 "Date",
                 "Description",
                 "Category",
@@ -2023,6 +2149,7 @@ class ExportDialog(tk.Toplevel):
             for e in sorted(self.expenses, key=lambda x: x.display_date()):
                 pct = e.amount / _exp_total * 100
                 row(
+                    widths,
                     time.strftime("%Y-%m-%d", time.localtime(e.display_date())),
                     e.description,
                     e.category,
@@ -2031,7 +2158,7 @@ class ExportDialog(tk.Toplevel):
                     f"{pct:.1f}%",
                 )
             total = sum(e.amount for e in self.expenses)
-            pdf.set_font("Helvetica", "B", 9)
+            pdf.set_font(font, "B", 9)
             pdf.cell(
                 0,
                 6,
@@ -2043,15 +2170,16 @@ class ExportDialog(tk.Toplevel):
 
         if self._incl_set.get() and self.settlements:
             section("Recorded payments")
-            row("Date", "From", "To", "Amount", "", "", bold=True, color=(80, 80, 80))
+            widths = (22, 40, 40, 34, 54)  # mm
+            row(widths, "Date", "From", "To", "Amount", "Note", bold=True, color=(80, 80, 80))
             for s in sorted(self.settlements, key=lambda x: x.display_date()):
                 row(
+                    widths,
                     time.strftime("%Y-%m-%d", time.localtime(s.display_date())),
                     self._member_name(s.from_key),
                     self._member_name(s.to_key),
                     f"{format_amount(s.amount, self.currency)} {self.currency}",
                     s.note or "",
-                    "",
                 )
             pdf.ln(4)
 
@@ -2064,13 +2192,14 @@ class ExportDialog(tk.Toplevel):
 
             # Balance per person with % share of total
             section("Balance per person")
+            widths = (56, 38, 38, 38, 20)  # mm
             row(
+                widths,
                 "Person",
                 "Net balance",
                 "Paid",
                 "Owes",
                 "% of total",
-                "",
                 bold=True,
                 color=(80, 80, 80),
             )
@@ -2089,30 +2218,31 @@ class ExportDialog(tk.Toplevel):
                 pct = paid / _exp_total * 100
                 sign = "+" if net >= 0 else ""
                 row(
+                    widths,
                     _u(m)[1],
                     f"{sign}{format_amount(net, self.currency)} {self.currency}",
                     format_amount(paid, self.currency),
                     format_amount(owes, self.currency),
                     f"{pct:.1f}%",
-                    "",
                 )
             pdf.ln(4)
 
             # Open debts
             section("Open debts")
+            widths = (60, 10, 60, 40, 20)  # mm
             if debts:
                 for d in debts:
                     pct = d.amount / _exp_total * 100
                     row(
+                        widths,
                         self._member_name(d.debtor),
                         "->",
                         self._member_name(d.creditor),
                         f"{format_amount(d.amount, self.currency)} {self.currency}",
                         f"{pct:.1f}%",
-                        "",
                     )
             else:
-                pdf.set_font("Helvetica", "", 9)
+                pdf.set_font(font, "", 9)
                 pdf.cell(0, 6, "All settled.", new_x="LMARGIN", new_y="NEXT")
 
         pdf.output(path)
@@ -2273,6 +2403,11 @@ class ActivityLogWindow(tk.Toplevel):
 
     def _populate(self, expenses, settlements, runtime_log):
         """Combines all entries: persisted + runtime."""
+        from models import format_amount
+
+        def money(minor):
+            return f"{format_amount(minor, self._currency)} {self._currency}"
+
         self._all_entries: list[tuple[int, str, str]] = []  # (ts, level, msg)
 
         # Reconstruct from expenses
@@ -2285,7 +2420,7 @@ class ActivityLogWindow(tk.Toplevel):
                     e.timestamp,
                     lvl,
                     f"Expense {'added' if not e.is_deleted else 'deleted'}: "
-                    f"'{e.description}'  {e.amount:.2f} {self._currency}  "
+                    f"'{e.description}'  {money(e.amount)}  "
                     f"[{e.category}]  by {who}",
                 )
             )
@@ -2299,7 +2434,7 @@ class ActivityLogWindow(tk.Toplevel):
                     s.timestamp,
                     lvl,
                     f"Payment recorded: {self._member_name(s.from_key)} -> "
-                    f"{self._member_name(s.to_key)}  {s.amount:.2f} {self._currency}"
+                    f"{self._member_name(s.to_key)}  {money(s.amount)}"
                     + ('  "' + s.note + '"' if s.note else ""),
                 )
             )
@@ -2455,6 +2590,7 @@ class ActivityLogWindow(tk.Toplevel):
 
 
 class App(tk.Tk):
+    SYNCING = "Syncing..."
     _refresh_job: str | None = None  # pending _schedule_refresh() timer
     # Set by _init_identity() before anything uses them
     _db: sqlite3.Connection
@@ -3168,12 +3304,12 @@ class App(tk.Tk):
                 anchor="w"
             )
             return
-        from currency import convert
+        from currency import exchange_rate, rate_str
 
         for cur in ["USD", "GBP", "CHF", "JPY", "CNY", "CAD", "SEK"]:
             if cur == self._group_currency or cur not in self._rates:
                 continue
-            rate = convert(1.0, cur, self._group_currency, self._rates)
+            rate = exchange_rate(cur, self._group_currency, self._rates)
             if rate is None:
                 continue
             row = tk.Frame(self._rates_frame, bg=PANEL)
@@ -3182,7 +3318,7 @@ class App(tk.Tk):
                 side="left"
             )
             _lbl(
-                row, f"= {rate:.4f} {self._group_currency}", fg=FG, font=FONT_SMALL, bg=PANEL
+                row, f"= {rate_str(rate)} {self._group_currency}", fg=FG, font=FONT_SMALL, bg=PANEL
             ).pack(side="left", padx=4)
 
     # ── Expenses ────────────────────────────────────────────────────
@@ -3800,7 +3936,8 @@ class App(tk.Tk):
         if exp.original_amount and exp.original_currency:
             _lbl(
                 left,
-                f"originally: {exp.original_amount} {exp.original_currency}",
+                f"originally: {format_amount(exp.original_amount, exp.original_currency)} "
+                f"{exp.original_currency}",
                 fg=AMBER,
                 font=FONT_SMALL,
                 bg=PANEL,
@@ -3865,6 +4002,8 @@ class App(tk.Tk):
         _div(self._event_list).pack(fill="x")
 
     def _render_settlement_row(self, s, pk_to_name):
+        from models import format_amount
+
         def name(pk):
             return pk_to_name.get(pk, pk[:8] + "…")
 
@@ -3887,7 +4026,8 @@ class App(tk.Tk):
         if s.original_amount and s.original_currency:
             _lbl(
                 left,
-                f"originally: {s.original_amount} {s.original_currency}",
+                f"originally: {format_amount(s.original_amount, s.original_currency)} "
+                f"{s.original_currency}",
                 fg=AMBER,
                 font=FONT_SMALL,
                 bg=BG,
@@ -3895,11 +4035,10 @@ class App(tk.Tk):
 
         right = tk.Frame(row, bg=BG)
         right.pack(side="right")
-        from models import format_amount as _fa3
 
         _lbl(
             right,
-            f"{_fa3(s.amount, self._group_currency)} {self._group_currency}",
+            f"{format_amount(s.amount, self._group_currency)} {self._group_currency}",
             fg=PURPLE,
             font=FONT_LARGE,
             bg=BG,
@@ -3979,10 +4118,12 @@ class App(tk.Tk):
                 self2._ui(self2._app._append_log, "sync", f"File received: {sha256[:16]}...")
 
             def on_history_synced(self2, counts):
-                total = sum(counts.values()) if isinstance(counts, dict) else counts
-                if total > 0:
-                    self2._ui(self2._app._refresh)
+                self2._ui(self2._app._on_history_synced, counts)
                 self2._ui(self2._app._append_log, "sync", f"History sync: +{counts}")
+
+            def on_history_failed(self2, pid):
+                self2._ui(self2._app._on_history_failed)
+                self2._ui(self2._app._append_log, "warn", f"History sync failed: {pid[:20]}...")
 
         network = P2PNetwork(
             self._group_key,
@@ -4003,6 +4144,7 @@ class App(tk.Tk):
         self._pending_downloads.clear()
         self._net_dot.configure(fg=FG_DIM)
         self._net_label.configure(text="offline")
+        self._sync_label.configure(text="no sync", fg=FG_DIM)
 
     def _own_user(self):
         """The own member record of the current group, as stored and signed."""
@@ -4046,6 +4188,7 @@ class App(tk.Tk):
             self._net_label.configure(
                 text="offline-mode" if peer_id == "offline-mode" else "offline", fg=FG_DIM
             )
+            self._on_history_failed()
 
     def _on_peer_change(self):
         if not self._network:
@@ -4199,21 +4342,32 @@ class App(tk.Tk):
 
     # ── P2P History-Sync ─────────────────────────────────────────────
 
-    def _on_history_synced(self, n_exp: int, n_set: int) -> None:
-        import time as _t
-
-        ts = _t.strftime("%H:%M")
-        msg = f"Sync {ts}: +{n_exp} expenses, +{n_set} payments"
+    def _on_history_synced(self, counts: dict) -> None:
+        now = time.strftime("%H:%M")
+        msg = f"Sync {now}: +{counts['expenses']} expenses, +{counts['settlements']} payments"
         self._sync_label.configure(text=msg, fg=GREEN)
-        self._refresh()
-        # Reset status after 8s
-        self.after(8000, lambda: self._sync_label.configure(text="last sync: " + ts, fg=FG_DIM))
+        if any(counts.values()):
+            self._refresh()
+
+        def fade():
+            if self._sync_label.cget("text") == msg:  # not replaced since
+                self._sync_label.configure(text=f"last sync: {now}", fg=FG_DIM)
+
+        self.after(8000, fade)
+
+    def _on_history_failed(self) -> None:
+        # With several peers one success is enough, so only end the waiting
+        if self._sync_label.cget("text") == self.SYNCING:
+            self._sync_label.configure(text="sync failed", fg=AMBER)
 
     def _manual_history_sync(self) -> None:
         if not self._network or not self._network.is_online:
             mb.showinfo("Offline", "No P2P network connected.", parent=self)
             return
-        self._sync_label.configure(text="Syncing...", fg=AMBER)
+        if not self._network.peer_count:
+            self._sync_label.configure(text="no peers connected", fg=AMBER)
+            return
+        self._sync_label.configure(text=self.SYNCING, fg=AMBER)
         self._network.request_history_from_all()
 
     # ── Filter helpers ────────────────────────────────────────────────
